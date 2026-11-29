@@ -48,7 +48,7 @@ int   kvs_array_mod(kvs_array_t *inst, char *key, char *value);
 int   kvs_array_exists(kvs_array_t *inst, char *key);
 int   kvs_array_traversal(kvs_array_t *inst, kvs_traversal_cb cb, void *ctx);
 
-// btrees
+// rbtree
 
 #define RED 1
 #define BLACK 2
@@ -67,24 +67,63 @@ typedef struct _rbtree_node {
     struct _rbtree_node *left;
     struct _rbtree_node *parent;
     KEY_TYPE             key;
-    void                *value;
+    char                *value;
 } rbtree_node;
 
 typedef struct _rbtree {
     rbtree_node *root;
-    rbtree_node *nil;
+    rbtree_node *nil;   // sentinel: every leaf and root->parent point here
+    mempool_t   *pool;  // pool for nodes and key/value strings
+    int          count; // number of keys stored
 } rbtree;
 
 typedef struct _rbtree kvs_rbtree_t;
 
-int   kvs_rbtree_create(kvs_rbtree_t *inst);
+/**
+ * mempool_t *m        pool used for every node and key/value string of this tree
+ * kvs_rbtree_t *inst  rbtree instance
+ */
+int   kvs_rbtree_create(mempool_t *m, kvs_rbtree_t *inst);
 void  kvs_rbtree_destory(kvs_rbtree_t *inst);
 int   kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value);
 char *kvs_rbtree_get(kvs_rbtree_t *inst, char *key);
 int   kvs_rbtree_del(kvs_rbtree_t *inst, char *key);
 int   kvs_rbtree_mod(kvs_rbtree_t *inst, char *key, char *value);
 int   kvs_rbtree_exist(kvs_rbtree_t *inst, char *key);
+int   kvs_rbtree_count(kvs_rbtree_t *inst);
 int   kvs_rbtree_traversal(kvs_rbtree_t *inst, kvs_traversal_cb cb, void *ctx);
+
+// skiplist
+
+#define KVS_SKIPLIST_MAX_LEVEL 16
+
+typedef struct skiplist_node_s {
+    char                   *key;
+    char                   *value;
+    int                     level;     // number of forward pointers
+    struct skiplist_node_s *forward[]; // forward[i]: next node on level i
+} skiplist_node_t;
+
+typedef struct kvs_skiplist_s {
+    skiplist_node_t *header; // dummy head with KVS_SKIPLIST_MAX_LEVEL levels
+    mempool_t       *pool;   // pool for nodes and key/value strings
+    int              level;  // current highest level in use (>= 1)
+    int              count;  // number of keys stored
+} kvs_skiplist_t;
+
+/**
+ * mempool_t *m          pool used for every node and key/value string of this list
+ * kvs_skiplist_t *inst  skiplist instance
+ */
+int   kvs_skiplist_create(mempool_t *m, kvs_skiplist_t *inst);
+void  kvs_skiplist_destory(kvs_skiplist_t *inst);
+int   kvs_skiplist_set(kvs_skiplist_t *inst, char *key, char *value);
+char *kvs_skiplist_get(kvs_skiplist_t *inst, char *key);
+int   kvs_skiplist_del(kvs_skiplist_t *inst, char *key);
+int   kvs_skiplist_mod(kvs_skiplist_t *inst, char *key, char *value);
+int   kvs_skiplist_exist(kvs_skiplist_t *inst, char *key);
+int   kvs_skiplist_count(kvs_skiplist_t *inst);
+int   kvs_skiplist_traversal(kvs_skiplist_t *inst, kvs_traversal_cb cb, void *ctx);
 
 // hash
 typedef struct hashnode_s {
