@@ -8,8 +8,19 @@
 #include <string.h>
 
 #define KVS_MAX_TOKENS 128
+
+#define KVS_RBUF_MAX 4096       // per-connection read buffer: the longest single command line
+#define KVS_RESPONSE_MAX 16384  // longest response produced by one handler call
+// NOTE: batch command requires batch response, so we need 64 bytes for the response. every response is one line. 
+// Only get will response with value length
+#define KVS_RESP_RESERVE 64     // response space that must be left before running another command
+
 // network
-typedef int (*msg_handler)(char *msg, int length, char *response);
+// Run every complete ('\n'-terminated) line in msg, write the replies to response
+// (at most KVS_RESPONSE_MAX bytes) and return the reply length, < 0 on error.
+// *consumed is the number of bytes handled; it always ends right after a '\n'.
+// The rest (a partial line, or lines left for lack of response space) stays for the next call.
+typedef int (*msg_handler)(char *msg, int length, char *response, int *consumed);
 
 extern int reactor_start(unsigned short port, msg_handler handler);
 extern int proactor_start(unsigned short port, msg_handler handler);
