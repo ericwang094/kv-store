@@ -43,6 +43,7 @@ enum {
     KVS_CMD_COUNT,
 };
 
+// split one line into tokens. Returns the token count, -1 if there are more than KVS_MAX_TOKENS
 int kvs_split_token(char *msg, char *tokens[]) {
     if (msg == NULL || tokens == NULL) {
         return -1;
@@ -54,7 +55,10 @@ int kvs_split_token(char *msg, char *tokens[]) {
     char *token = strtok(msg, " \r\n");
 
     // 2. Loop until tokens remain
-    while(token != NULL) {
+    while (token != NULL) {
+        if (idx == KVS_MAX_TOKENS) {
+            return -1; // too many tokens, tokens[] is full
+        }
         tokens[idx++] = token;
         token = strtok(NULL, " \r\n");
     }
@@ -62,12 +66,33 @@ int kvs_split_token(char *msg, char *tokens[]) {
     return idx;
 }
 
+// write one reply line; if it doesn't fit in cap, write "ERROR\r\n" instead.
+// cap is always >= KVS_RESP_RESERVE here, so the ERROR line itself always fits
+static int kvs_reply(char *response, int cap, const char *fmt, const char *arg) {
+    int n = snprintf(response, cap, fmt, arg);
+    if (n < 0 || n >= cap) {
+        n = snprintf(response, cap, "ERROR\r\n");
+    }
+    return n;
+}
+
+// minimum token count (including the command name) for each command
+static const int command_argc[] = {
+    3, // SET key value
+    2, // GET key
+    2, // DEL key
+    3, // MOD key value
+    2, // EXIST key
+    1, // SAVE
+};
+
 // SET key value
 // tokens[0]: SET
 // tokens[1]: Key
 // tokens[2]: Value
-int kvs_filter_protocol(char **tokens, int count, char *response) {
-    if (tokens[0] == NULL || count == 0 || response == NULL) {
+// cap: space left in response
+int kvs_filter_protocol(char **tokens, int count, char *response, int cap) {
+    if (tokens == NULL || count <= 0 || tokens[0] == NULL || response == NULL || cap <= 0) {
         return -1;
     }
 
@@ -76,6 +101,11 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         if (strcmp(tokens[0], command[cmd]) == 0) {
             break;
         }
+    }
+
+    // unknown command, or wrong number of arguments
+    if (cmd == KVS_CMD_COUNT || count != command_argc[cmd]) {
+        return kvs_reply(response, cap, "ERROR\r\n", NULL);
     }
 
     int   length = 0;
@@ -93,21 +123,21 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
             }
 
             if (ret < 0) {
-                length = sprintf(response, "ERROR\r\n");
+                length = kvs_reply(response, cap, "ERROR\r\n", NULL);
             } else if (ret == 0) {
-                length = sprintf(response, "OK\r\n");
+                length = kvs_reply(response, cap, "OK\r\n", NULL);
             } else {
-                length = sprintf(response, "EXIST\r\n");
+                length = kvs_reply(response, cap, "EXIST\r\n", NULL);
             }
             break;
         case KVS_CMD_GET: {
-            char *result = NULL;
-            result = kvs_engine_get(key);
+            char *result = kvs_engine_get(key);
 
             if (result == NULL) {
-                length = sprintf(response, "NO EXIST\r\n"); 
+                length = kvs_reply(response, cap, "NO EXIST\r\n", NULL);
             } else {
-                length = sprintf(response, "%s\r\n", result);
+                // a long value may not fit: GET has no side effect, so ERROR is safe
+                length = kvs_reply(response, cap, "%s\r\n", result);
             }
             break;
         }
@@ -119,11 +149,11 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
             }
 
             if (ret < 0) {
-                length = sprintf(response, "ERROR\r\n");
-            } else if (ret == 0){ 
-                length = sprintf(response, "OK\r\n");
+                length = kvs_reply(response, cap, "ERROR\r\n", NULL);
+            } else if (ret == 0) {
+                length = kvs_reply(response, cap, "OK\r\n", NULL);
             } else {
-                length = sprintf(response, "NO EXIST\r\n");
+                length = kvs_reply(response, cap, "NO EXIST\r\n", NULL);
             }
             break;
         case KVS_CMD_MOD:
@@ -134,20 +164,20 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
             }
 
             if (ret < 0) {
-                length = sprintf(response, "ERROR\r\n");
-            } else if (ret == 0){
-                length = sprintf(response, "OK\r\n");
+                length = kvs_reply(response, cap, "ERROR\r\n", NULL);
+            } else if (ret == 0) {
+                length = kvs_reply(response, cap, "OK\r\n", NULL);
             } else {
-                length = sprintf(response, "NO EXIST\r\n");
+                length = kvs_reply(response, cap, "NO EXIST\r\n", NULL);
             }
             break;
         case KVS_CMD_EXIST:
             ret = kvs_engine_exist(key);
 
             if (ret == 0) {
-                length = sprintf(response, "EXIST\r\n");
+                length = kvs_reply(response, cap, "EXIST\r\n", NULL);
             } else {
-                length = sprintf(response, "NO EXIST\r\n");
+                length = kvs_reply(response, cap, "NO EXIST\r\n", NULL);
             }
             break;
         case KVS_CMD_SAVE:
@@ -158,34 +188,69 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
                 fprintf(stderr, "warning: snapshot saved but aof reset failed, log kept\n");
             }
             if (ret == 0) {
-                length = sprintf(response, "OK\r\n");
+                length = kvs_reply(response, cap, "OK\r\n", NULL);
             } else {
-                length = sprintf(response, "ERROR\r\n");
+                length = kvs_reply(response, cap, "ERROR\r\n", NULL);
             }
             break;
         default:
-            length = sprintf(response, "ERROR\r\n");
+            length = kvs_reply(response, cap, "ERROR\r\n", NULL);
             break;
     }
 
     return length;
 }
 
+// pipeline: run every complete line in msg, one reply line per command, in order.
+// A line without '\n' is a partial command (TCP may split it across recvs): it is left
+// unconsumed and runs once the rest arrives. See msg_handler in kvstore.h.
+int kvs_protocol(char *msg, int length, char *response, int *consumed) {
 
-int kvs_protocol(char *msg, int length, char *response) {
-
-    if (msg == NULL || length <= 0 || response == NULL) {
+    if (msg == NULL || length < 0 || response == NULL || consumed == NULL) {
         return -1;
     }
 
-    char *tokens[KVS_MAX_TOKENS] = {0};
+    int out = 0; // bytes written to response
+    int pos = 0; // bytes of msg consumed
 
-    int count = kvs_split_token(msg, tokens);
-    if (count == -1) {
-        return -1;
+    while (pos < length) {
+        char *line = msg + pos;
+        char *nl   = memchr(line, '\n', length - pos);
+        if (nl == NULL) {
+            break; // partial line: wait for more data
+        }
+
+        // not enough response space for another reply: stop here, the remaining
+        // lines stay in the buffer and run after this response has been sent
+        if (KVS_RESPONSE_MAX - out < KVS_RESP_RESERVE) {
+            break;
+        }
+
+        *nl = '\0';
+        if (nl > line && nl[-1] == '\r') {  // nl[-1] == *(nl - 1), get the previous char
+            nl[-1] = '\0';
+        }
+        pos = (int)(nl - msg) + 1;
+
+        char *tokens[KVS_MAX_TOKENS] = {0};
+        int   count = kvs_split_token(line, tokens);
+        if (count == 0) {
+            continue; // empty line, no reply
+        }
+
+        int n;
+        if (count < 0) {
+            n = kvs_reply(response + out, KVS_RESPONSE_MAX - out, "ERROR\r\n", NULL);
+        } else {
+            n = kvs_filter_protocol(tokens, count, response + out, KVS_RESPONSE_MAX - out);
+        }
+        if (n > 0) {
+            out += n;
+        }
     }
 
-    return kvs_filter_protocol(tokens, count, response);
+    *consumed = pos;
+    return out;
 }
 
 int init_kvengine(void) {

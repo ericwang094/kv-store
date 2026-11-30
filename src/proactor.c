@@ -1,30 +1,37 @@
-
 #include <liburing.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
+#include "kvstore.h"
+
 #define EVENT_ACCEPT 0
 #define EVENT_READ 1
 #define EVENT_WRITE 2
 
 #define ENTRIES_LENGTH 1024
-#define BUFFER_LENGTH 1024
 #define MAX_CONN 1024
 
-
-extern int kvs_protocol(char *msg, int length, char *response);
-
-typedef int (*msg_handler)(char *msg, int length, char *response);
 static msg_handler kvs_handler;
 
-
+/*
+ * TCP is a byte stream: one recv may hold several commands, or only part of one.
+ * rbuf keeps the bytes that have not been handled yet (rlen of them); every recv
+ * appends to it, the handler consumes the complete lines, and the rest (a partial
+ * line) is moved to the front to wait for the next recv.
+ *
+ * Each connection has exactly one recv or send in flight at a time.
+ */
 struct conn_info {
-    int fd;
-    int event;
-    char buffer[BUFFER_LENGTH];
-    char wbuffer[BUFFER_LENGTH];
+    int  fd;
+    int  event;
+    int  rlen;                 // bytes in rbuf not handled yet
+    int  wlen;                 // bytes of the current response
+    int  woff;                 // bytes of the current response already sent
+    int  close_after_send;     // close the connection once the response is sent
+    char rbuf[KVS_RBUF_MAX + 1]; // +1 for the '\0' terminator
+    char wbuffer[KVS_RESPONSE_MAX];
 };
 
 struct conn_info conn_list[MAX_CONN] = {0};
@@ -48,39 +55,33 @@ int p_init_server(unsigned short port) {
     return sockfd;
 }
 
-int set_event_recv(struct io_uring *ring, int sockfd, size_t len, int flags) {
+// receive into the free space after the bytes already kept in rbuf
+static int set_event_recv(struct io_uring *ring, struct conn_info *conn) {
 
     struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
     if (sqe == NULL) {
         return -1; // queue is full
     }
 
-    struct conn_info *conn = &conn_list[sockfd];
-    conn->fd = sockfd;
     conn->event = EVENT_READ;
-    memset(conn->buffer, 0, len);
 
-    io_uring_prep_recv(sqe, sockfd, conn->buffer, len, flags);
+    io_uring_prep_recv(sqe, conn->fd, conn->rbuf + conn->rlen, KVS_RBUF_MAX - conn->rlen, 0);
     io_uring_sqe_set_data(sqe, conn);
 
     return 0;
 }
 
-int set_event_send(struct io_uring *ring, int sockfd, size_t len, int flags) {
+// send the part of the response that has not been sent yet
+static int set_event_send(struct io_uring *ring, struct conn_info *conn) {
 
     struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
     if (sqe == NULL) {
         return -1;
     }
 
-    struct conn_info *conn = &conn_list[sockfd];
-    conn->fd = sockfd;
     conn->event = EVENT_WRITE;
 
-    // TODO: to echo
-    // memset(conn->buffer, 0, len);
-
-    io_uring_prep_send(sqe, sockfd, conn->wbuffer, len, flags);
+    io_uring_prep_send(sqe, conn->fd, conn->wbuffer + conn->woff, conn->wlen - conn->woff, 0);
     io_uring_sqe_set_data(sqe, conn);
 
     return 0;
@@ -103,6 +104,58 @@ int set_event_accept(struct io_uring *ring, int sockfd, struct sockaddr *addr, s
     io_uring_sqe_set_data(sqe, conn);
 
     return 0;
+}
+
+static void conn_reset(struct conn_info *conn, int fd) {
+    conn->fd               = fd;
+    conn->rlen             = 0;
+    conn->wlen             = 0;
+    conn->woff             = 0;
+    conn->close_after_send = 0;
+}
+
+static void conn_close(struct conn_info *conn) {
+    close(conn->fd);
+    conn_reset(conn, -1);
+}
+
+// run the complete lines in rbuf, then either send the replies or wait for more data
+static void process_conn(struct io_uring *ring, struct conn_info *conn) {
+
+    conn->rbuf[conn->rlen] = '\0';
+
+    int consumed = 0;
+    // n is total number of char that is written
+    int n        = kvs_handler(conn->rbuf, conn->rlen, conn->wbuffer, &consumed);
+    if (n < 0) {
+        conn_close(conn);
+        return;
+    }
+
+    // keep the unhandled bytes (a partial line, or lines waiting for response space)
+    if (consumed > 0) {
+        memmove(conn->rbuf, conn->rbuf + consumed, conn->rlen - consumed);
+        conn->rlen -= consumed;
+    }
+
+    if (n > 0) {
+        // after this send completes, process_conn runs again for any lines left in rbuf
+        conn->wlen = n;
+        conn->woff = 0;
+        set_event_send(ring, conn);
+        return;
+    }
+
+    if (conn->rlen == KVS_RBUF_MAX) {
+        // buffer full and still no '\n': the line is too long to ever run
+        conn->wlen             = snprintf(conn->wbuffer, KVS_RESPONSE_MAX, "ERROR\r\n");
+        conn->woff             = 0;
+        conn->close_after_send = 1;
+        set_event_send(ring, conn);
+        return;
+    }
+
+    set_event_recv(ring, conn);
 }
 
 int proactor_start(unsigned short port, msg_handler handler) {
@@ -152,27 +205,34 @@ int proactor_start(unsigned short port, msg_handler handler) {
                     continue;
                 }
 
-                set_event_recv(&ring, connfd, BUFFER_LENGTH-1, 0);
+                conn_reset(&conn_list[connfd], connfd); // drop anything left by a previous fd
+                set_event_recv(&ring, &conn_list[connfd]);
 
             } else if (info->event == EVENT_READ) {
 
                 if (ret <= 0) {
-                    close(info->fd);
-                } else {
-
-                    ret = kvs_handler(info->buffer, ret, info->wbuffer);
-                    set_event_send(&ring, info->fd, ret, 0);
+                    conn_close(info);
+                    continue;
                 }
+
+                info->rlen += ret;
+                process_conn(&ring, info);
+
             } else if (info->event == EVENT_WRITE) {
 
                 if (ret <= 0) {
                     printf("write failed for fd: %d, %s\n", info->fd, strerror(-ret));
-                    close(info->fd);
+                    conn_close(info);
                     continue;
-                } else {
-                    // printf("set_event_send ret: %d, %s\n", ret, buffer);
+                }
 
-                    set_event_recv(&ring, info->fd, BUFFER_LENGTH - 1, 0);
+                info->woff += ret;
+                if (info->woff < info->wlen) {
+                    set_event_send(&ring, info); // partial send: send the rest
+                } else if (info->close_after_send) {
+                    conn_close(info);
+                } else {
+                    process_conn(&ring, info); // run lines that were waiting, or recv
                 }
             }
         }
