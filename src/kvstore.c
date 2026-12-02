@@ -355,10 +355,9 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // reactor_start(port, kvs_protocol);
-    // ntyco_start(port, kvs_protocol);
-    proactor_start(port, kvs_protocol, master_fd);
+    // reactor (epoll) or proactor (io_uring), chosen by NET_SRC in the Makefile
+    net_start(port, kvs_protocol, master_fd);
 
     kvs_shutdown();
-    return -1; // proactor_start only returns on error
+    return -1; // net_start only returns on error
 }

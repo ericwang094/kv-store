@@ -154,7 +154,7 @@ static int set_event_send(struct io_uring *ring, struct conn_info *conn, struct 
     conn->event   = EVENT_WRITE;
     conn->sending = b;
 
-    io_uring_prep_send(sqe, conn->fd, b->data + b->off, send_buf_pending(b), 0);
+    io_uring_prep_send(sqe, conn->fd, b->data + b->off, send_buf_pending(b), MSG_NOSIGNAL);
     io_uring_sqe_set_data(sqe, conn);
 
     return 0;
@@ -195,7 +195,7 @@ static void conn_reset(struct conn_info *conn, int fd) {
 }
 
 static void conn_close(struct conn_info *conn) {
-    proactor_repl_detach(conn->fd);
+    net_repl_detach(conn->fd);
     close(conn->fd);
     conn_reset(conn, -1);
 }
@@ -270,7 +270,7 @@ static void process_conn(struct io_uring *ring, struct conn_info *conn) {
 
 // ---- used by the replication module ----
 
-int proactor_repl_attach(int fd) {
+int net_repl_attach(int fd) {
     if (fd < 0 || fd >= MAX_CONN || conn_list[fd].fd != fd || conn_list[fd].repl != NULL) {
         return -1;
     }
@@ -283,7 +283,7 @@ int proactor_repl_attach(int fd) {
     return 0;
 }
 
-void proactor_repl_detach(int fd) {
+void net_repl_detach(int fd) {
     if (fd < 0 || fd >= MAX_CONN || conn_list[fd].repl == NULL) {
         return;
     }
@@ -292,7 +292,7 @@ void proactor_repl_detach(int fd) {
     conn_list[fd].repl = NULL;
 }
 
-int proactor_repl_append(int fd, const char *data, int len) {
+int net_repl_append(int fd, const char *data, int len) {
     if (fd < 0 || fd >= MAX_CONN || conn_list[fd].repl == NULL || data == NULL || len < 0) {
         return -1;
     }
@@ -401,4 +401,8 @@ int proactor_start(unsigned short port, msg_handler handler, int master_fd) {
 
         io_uring_cq_advance(&ring, nready);
     }
+}
+
+int net_start(unsigned short port, msg_handler handler, int master_fd) {
+    return proactor_start(port, handler, master_fd);
 }

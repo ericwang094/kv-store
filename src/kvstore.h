@@ -22,19 +22,24 @@
 // The rest (a partial line, or lines left for lack of response space) stays for the next call.
 typedef int (*msg_handler)(char *msg, int length, char *response, int *consumed);
 
-extern int reactor_start(unsigned short port, msg_handler handler);
-// master_fd: on a replica, the connection to the master after the full sync; -1 otherwise
+// Network layer: exactly one of reactor.c (epoll, the default) / proactor.c (io_uring) is
+// linked (NET_SRC in the Makefile). Both provide the same functions below.
+// master_fd: on a replica, the connection to the master after the full sync; -1 otherwise.
+// Only returns on error.
+extern int reactor_start(unsigned short port, msg_handler handler, int master_fd);
 extern int proactor_start(unsigned short port, msg_handler handler, int master_fd);
 extern int ntyco_start(unsigned short port, msg_handler handler);
+// whichever network layer is linked
+int net_start(unsigned short port, msg_handler handler, int master_fd);
 
 // fd of the connection whose lines the handler is running; set by the network layer
 extern int g_cur_fd;
 
-// replication output (proactor.c): mark fd as a replica connection, then queue bytes to it.
+// replication output (network layer): mark fd as a replica connection, then queue bytes to it.
 // 0 ok, -1 on error
-int  proactor_repl_attach(int fd);
-int  proactor_repl_append(int fd, const char *data, int len);
-void proactor_repl_detach(int fd); // undo attach (drops anything queued)
+int  net_repl_attach(int fd);
+int  net_repl_append(int fd, const char *data, int len);
+void net_repl_detach(int fd); // undo attach (drops anything queued)
 
 typedef int (*kvs_traversal_cb)(const char *key, const char *value, void *ctx);
 

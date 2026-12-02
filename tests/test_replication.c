@@ -198,6 +198,13 @@ int main(int argc, char *argv[]) {
     const char    *ip   = argv[2];
     unsigned short port = (unsigned short)atoi(argv[3]);
 
+    // check the command before connecting: with it missing, every argument shifts by one
+    // ("test_replication 127.0.0.1 9999 10000" would try to connect to ip "9999")
+    if (strcmp(cmd, "fill") != 0 && strcmp(cmd, "check") != 0 && strcmp(cmd, "sync") != 0) {
+        printf("unknown command '%s' (want fill, check or sync)\n", cmd);
+        return -1;
+    }
+
     if (strcmp(cmd, "sync") == 0) {
         long min_len = argc == 5 ? atol(argv[4]) : DEFAULT_MIN_SNAPSHOT;
         return cmd_sync(ip, port, min_len);

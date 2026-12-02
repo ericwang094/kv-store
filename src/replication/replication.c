@@ -36,14 +36,14 @@ int kvs_repl_handle_sync(int fd) {
     }
     long size = (long)st.st_size;
 
-    if (proactor_repl_attach(fd) != 0) {
+    if (net_repl_attach(fd) != 0) {
         fclose(fp);
         return -1;
     }
 
     char hdr[64];
     int  hlen = snprintf(hdr, sizeof(hdr), "FULLSYNC %ld\r\n", size);
-    int  ret  = proactor_repl_append(fd, hdr, hlen);
+    int  ret  = net_repl_append(fd, hdr, hlen);
 
     // copy the file in chunks straight into the connection's output buffer
     static char chunk[REPL_IO_CHUNK];
@@ -54,13 +54,13 @@ int kvs_repl_handle_sync(int fd) {
             ret = -1;
             break;
         }
-        ret = proactor_repl_append(fd, chunk, (int)n);
+        ret = net_repl_append(fd, chunk, (int)n);
         left -= (long)n;
     }
     fclose(fp);
 
     if (ret != 0) {
-        proactor_repl_detach(fd);
+        net_repl_detach(fd);
         return -1;
     }
     return 0;
