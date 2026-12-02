@@ -18,21 +18,21 @@
 ## 流程
 1. **master 收到客户端写命令**：`SET k v` 在 `kvs_filter_protocol` 里执行成功（引擎返回 0），照常写 AOF、回 `OK`。
 2. **master 生成复制命令**：在同一个位置调用 `kvs_repl_propagate`，拼出 `SET k v\r\n`（MOD、DEL 同理），交给网络层。只有引擎真正改了数据才传播；`EXIST` / `NO EXIST` 这类没改数据的结果不传。
-3. **追加到每个 replica 的 `out`**：reactor 遍历 replica 列表，把这条命令追加到每个 replica 的 `out` 末尾（快照没发完也一样，直接排在后面，顺序天然正确），并把这个 replica 标记为 dirty。未发送量超过 64MB 的 replica 直接关闭。
+3. **追加到每个 replica 的 `out`**：reactor 扫一遍 `conn_list`，对每个 `repl != NULL` 的连接（即 replica），把这条命令追加到每个 replica 的 `out` 末尾（快照没发完也一样，直接排在后面，顺序天然正确），并把这个 replica 标记为 dirty。未发送量超过 64MB 的 replica 直接关闭。
 4. **本轮事件处理完后统一发送**：一次 `epoll_wait` 返回的事件全部处理完后，对每个 dirty 的 replica 调一次 `conn_flush`：发得完就结束；socket 满了（`EAGAIN`）就挂上 `EPOLLOUT`，由 `on_writable` 接着发。这样客户端一个 pipeline 批次里的 100 条写命令，每个 replica 只需要一次 send。
 5. **replica 收到命令流**：master 连接（`is_master_link`）上的数据交给 `kvs_protocol` 执行。这里是字节流，一条命令可能被拆到两次 recv，靠 pipeline 已有的半行缓冲拼起来。
 6. **replica 执行但不回复**：命令照常写引擎、写本地 AOF；回复直接丢弃，不发给 master。回复缓冲区满了导致 `kvs_protocol` 中途暂停时，立刻再调用一次，直到 `rbuf` 里的完整行全部执行完。
 7. **replica 拒绝普通客户端写入**：普通客户端连接上的 SET/MOD/DEL/SAVE 回 `ERROR READONLY`，只有来自 master 连接的写命令才执行。
-8. **连接断开**：replica 掉线时，master 上这个连接的 `EPOLLIN` 马上读到 0，关闭并从 replica 列表移除；发送失败或超限时同样关闭。replica 的 master 连接断开时打印日志，replica 继续以只读方式提供（可能过时的）读服务。
+8. **连接断开**：replica 掉线时，master 上这个连接的 `EPOLLIN` 马上读到 0，`conn_close` → `net_repl_detach` 把 `repl` 置回 `NULL`，之后扫 `conn_list` 时就不再算它；发送失败或超限时同样关闭。replica 的 master 连接断开时打印日志，replica 继续以只读方式提供（可能过时的）读服务。
 
 ## 改动
 
 ### 1. `src/reactor.c`
 - **`out` 压缩**：`send_buf_append` 追加前，如果 `off > 0` 且 `off` 超过容量的一半，`memmove` 把未发送部分挪到开头（`len -= off; off = 0`）。否则持续写入时 `off` 一直追不上 `len`，已发送的部分永远不释放，缓冲区无限变大。
-- **replica 列表**：`static int g_repl_fds[MAX_CONN]` + 计数；`net_repl_attach` 加入，`net_repl_detach` 移除（`conn_close` 已经调用 detach）。`struct repl_link` 增加 `int dirty`。
-- **`int net_repl_broadcast(const char *data, int len)`**（新，声明在 `kvstore.h`）：对列表里每个 replica：未发送量 `len - off` 加上新数据超过 `KVS_REPL_OUTBUF_MAX` 时打印日志并 `conn_close`；否则 `send_buf_append` 到 `out`、`dirty = 1`。返回成功追加的 replica 数。
-  - 遍历时注意 `conn_close` 会修改列表：倒序遍历，或者先复制一份 fd 列表再处理。
-- **主循环末尾 flush**：`for` 处理完本轮全部事件后，对列表里 `dirty` 的 replica：`dirty = 0`，`conn_flush` → 失败就 `conn_close`，否则 `conn_update_watch`（还有未发数据时会挂上 `EPOLLOUT`）。
+- **不单独维护 replica 列表**：需要所有 replica 时直接扫 `conn_list[0..MAX_CONN)`，`repl != NULL` 的就是 replica（`net_repl_attach` 设置、`conn_close` → `net_repl_detach` 清除，已有逻辑不变）。每次扫 1024 格，代价约 1µs，相对当前 QPS 可以忽略；好处是不用同步维护第二份状态。`struct repl_link` 增加 `int dirty`。
+- **`int net_repl_broadcast(const char *data, int len)`**（新，声明在 `kvstore.h`）：扫 `conn_list`，对每个 `repl != NULL` 的连接：未发送量 `len - off` 加上新数据超过 `KVS_REPL_OUTBUF_MAX` 时打印日志并 `conn_close`；否则 `send_buf_append` 到 `out`、`dirty = 1`。返回成功追加的 replica 数。
+  - 扫描中途 `conn_close` 只改动当前这一格（`repl` 置 `NULL`、`fd` 重置），不影响其余格子，可以直接继续往后扫。
+- **主循环末尾 flush**：`for` 处理完本轮全部事件后，扫 `conn_list`，对 `repl != NULL && repl->dirty` 的连接：`dirty = 0`，`conn_flush` → 失败就 `conn_close`，否则 `conn_update_watch`（还有未发数据时会挂上 `EPOLLOUT`）。
 - **master 连接（replica 端）**：`on_readable` 里 `is_master_link` 分支，把现在的「丢弃数据」换成：设置 `g_cur_from_master = 1`，循环调用 `kvs_handler` 直到 `consumed == 0`（每次 `memmove` 剩余数据），回复全部丢弃，结束后把 `g_cur_from_master` 清零。`rlen == KVS_RBUF_MAX` 且没有完整行（master 发来超长行）时打印错误并关闭。
 
 ### 2. `src/proactor.c`

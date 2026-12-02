@@ -66,6 +66,22 @@ int kvs_repl_handle_sync(int fd) {
     return 0;
 }
 
+void kvs_repl_propagate(const char *cmd, const char *key, const char *value) {
+    // key and value come from one command line, so they fit in KVS_RBUF_MAX together
+    char line[KVS_RBUF_MAX + 16];
+    int  n;
+    if (value != NULL) {
+        n = snprintf(line, sizeof(line), "%s %s %s\r\n", cmd, key, value);
+    } else {
+        n = snprintf(line, sizeof(line), "%s %s\r\n", cmd, key);
+    }
+    if (n < 0 || n >= (int)sizeof(line)) {
+        fprintf(stderr, "repl: command too long to propagate, replicas may diverge\n");
+        return;
+    }
+    net_repl_broadcast(line, n);
+}
+
 // ---------------- replica side ----------------
 
 static int send_all(int fd, const char *buf, int len) {

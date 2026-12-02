@@ -4,7 +4,9 @@
 
 static mempool_t g_pool;
 
-int g_cur_fd = -1; // see kvstore.h
+int g_cur_fd            = -1; // see kvstore.h
+int g_cur_from_master   = 0;
+int g_is_replica        = 0;
 
 void *kvs_malloc(mempool_t *m, size_t size) {
     void *ptr = memp_alloc(m, size);
@@ -114,6 +116,18 @@ int kvs_filter_protocol(char **tokens, int count, char *response, int cap) {
         return kvs_reply(response, cap, "ERROR\r\n", NULL);
     }
 
+    if (g_is_replica) {
+        // no cascading: a replica does not serve SYNC
+        if (cmd == KVS_CMD_SYNC) {
+            return kvs_reply(response, cap, "ERROR\r\n", NULL);
+        }
+        // writes only come from the master; clients may only read
+        if (!g_cur_from_master &&
+            (cmd == KVS_CMD_SET || cmd == KVS_CMD_MOD || cmd == KVS_CMD_DEL || cmd == KVS_CMD_SAVE)) {
+            return kvs_reply(response, cap, "ERROR READONLY\r\n", NULL);
+        }
+    }
+
     int   length = 0;
     int   ret    = 0;
     char *key    = tokens[1];
@@ -122,6 +136,11 @@ int kvs_filter_protocol(char **tokens, int count, char *response, int cap) {
     switch(cmd) {
         case KVS_CMD_SET:
             ret = kvs_engine_set(key, value);
+
+            // the engine changed: replicas must change too, even if the AOF write below fails
+            if (ret == 0) {
+                kvs_repl_propagate("SET", key, value);
+            }
 
             // save aof file
             if (ret == 0 && kvs_aof_append(KVS_AOF_OP_SET, key, value) < 0) {
@@ -150,6 +169,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response, int cap) {
         case KVS_CMD_DEL:
             ret = kvs_engine_del(key);
 
+            if (ret == 0) {
+                kvs_repl_propagate("DEL", key, NULL);
+            }
+
             if (ret == 0 && kvs_aof_append(KVS_AOF_OP_DEL, key, NULL) < 0) {
                 ret = -1;
             }
@@ -164,6 +187,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response, int cap) {
             break;
         case KVS_CMD_MOD:
             ret = kvs_engine_mod(key, value);
+
+            if (ret == 0) {
+                kvs_repl_propagate("MOD", key, value);
+            }
 
             if (ret == 0 && kvs_aof_append(KVS_AOF_OP_MOD, key, value) < 0) {
                 ret = -1;
@@ -311,7 +338,8 @@ int main(int argc, char *argv[]) {
         return -1;
     }
 
-    int port = atoi(argv[1]);
+    int port     = atoi(argv[1]);
+    g_is_replica = is_replica;
     int ret = init_kvengine();
     if (ret != 0) {
         return -1;

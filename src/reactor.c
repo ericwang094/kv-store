@@ -12,12 +12,14 @@
 #include <unistd.h>
 
 #include "kvstore.h"
+#include "replication/repl.h"
 
 #define MAX_CONN    1024
 #define MAX_EVENTS  1024
 
 static msg_handler kvs_handler;
 static int         epfd = -1;
+static int         repl_any_dirty; // some replica got data in this event batch (see repl_flush_dirty)
 
 /*
  * Bytes waiting to be sent, plus how far the sending has got.
@@ -33,7 +35,8 @@ struct send_buf {
 
 // only a connection that sent SYNC (master side) has one; NULL for everything else
 struct repl_link {
-    struct send_buf out; // FULLSYNC header + snapshot (+ the write stream in stage 2)
+    struct send_buf out;   // FULLSYNC header + snapshot, then the stream of write commands
+    int             dirty; // got new data in this event batch, flush it at the end of the batch
 };
 
 /*
@@ -78,6 +81,13 @@ static int send_buf_append(struct send_buf *b, const char *data, int len) {
 
     if (b->off == b->len) {
         b->off = b->len = 0; // everything sent: reuse from the start
+    } else if (b->off > b->cap / 2) {
+        // more than half is already sent: move the unsent part to the front. Without this
+        // a replica that keeps getting writes never empties out, off never catches up
+        // with len, and the sent bytes at the front are never reused.
+        memmove(b->data, b->data + b->off, b->len - b->off);
+        b->len -= b->off;
+        b->off  = 0;
     }
 
     if (b->len + len > b->cap) {
@@ -307,6 +317,55 @@ static int process_conn(struct conn_info *conn) {
     return 0;
 }
 
+/*
+ * replica side: run the write commands the master streams to us.
+ * They change the engine and the local AOF like any command, but nobody waits for
+ * the replies, so they are dropped. kvs_handler stops early when the reply buffer is
+ * full; with nothing to send we just call it again until only a partial line is left.
+ */
+static void run_master_stream(struct conn_info *conn) {
+    g_cur_from_master = 1;
+    while (1) {
+        conn->rbuf[conn->rlen] = '\0';
+        g_cur_fd               = conn->fd;
+
+        int consumed = 0;
+        int n        = kvs_handler(conn->rbuf, conn->rlen, conn->wbuffer, &consumed);
+        if (n < 0 || consumed == 0) {
+            break;
+        }
+        memmove(conn->rbuf, conn->rbuf + consumed, conn->rlen - consumed);
+        conn->rlen -= consumed;
+    }
+    g_cur_from_master = 0;
+
+    if (conn->rlen == KVS_RBUF_MAX) {
+        printf("master sent a line longer than %d bytes\n", KVS_RBUF_MAX);
+        conn_close(conn);
+    }
+}
+
+// end of an event batch: send what the batch's writes queued to each replica
+static void repl_flush_dirty(void) {
+    if (!repl_any_dirty) {
+        return;
+    }
+    repl_any_dirty = 0;
+
+    for (int i = 0; i < MAX_CONN; i++) {
+        struct conn_info *conn = &conn_list[i];
+        if (conn->repl == NULL || !conn->repl->dirty) {
+            continue;
+        }
+        conn->repl->dirty = 0;
+        if (conn_flush(conn) < 0) {
+            conn_close(conn); // only touches conn_list[i]: safe to keep scanning
+            continue;
+        }
+        conn_update_watch(conn); // EPOLLOUT while something is left
+    }
+}
+
 // ---- event callbacks ----
 
 static void on_accept(int listenfd) {
@@ -353,9 +412,7 @@ static void on_readable(struct conn_info *conn) {
     conn->rlen += n;
 
     if (conn->is_master_link) {
-        // stage 1: the master sends nothing after the snapshot. The stream of
-        // write commands (and running it without replying) comes in stage 2.
-        conn->rlen = 0;
+        run_master_stream(conn);
         return;
     }
 
@@ -414,6 +471,38 @@ int net_repl_append(int fd, const char *data, int len) {
         return -1;
     }
     return send_buf_append(&conn_list[fd].repl->out, data, len);
+}
+
+/*
+ * A connection is a replica exactly when repl != NULL, so scan conn_list instead of
+ * keeping a separate list (1024 slots, ~1us). conn_close only changes the slot it
+ * closes, so closing in the middle of the scan is fine.
+ */
+int net_repl_broadcast(const char *data, int len) {
+    int queued = 0;
+    for (int i = 0; i < MAX_CONN; i++) {
+        struct conn_info *conn = &conn_list[i];
+        if (conn->repl == NULL) {
+            continue;
+        }
+
+        struct send_buf *out = &conn->repl->out;
+        if ((long)send_buf_pending(out) + len > KVS_REPL_OUTBUF_MAX) {
+            printf("replica fd %d is too far behind (%d bytes unsent), disconnecting it\n",
+                   conn->fd, send_buf_pending(out));
+            conn_close(conn);
+            continue;
+        }
+        if (send_buf_append(out, data, len) != 0) {
+            printf("replica fd %d: out of memory, disconnecting it\n", conn->fd);
+            conn_close(conn);
+            continue;
+        }
+        conn->repl->dirty = 1;
+        repl_any_dirty    = 1;
+        queued++;
+    }
+    return queued;
 }
 
 // ---- main loop ----
@@ -478,6 +567,9 @@ int reactor_start(unsigned short port, msg_handler handler, int master_fd) {
                 }
             }
         }
+
+        // one send per replica for all the writes of this batch (e.g. a whole pipeline)
+        repl_flush_dirty();
     }
 }
 

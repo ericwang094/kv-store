@@ -299,6 +299,25 @@ int net_repl_append(int fd, const char *data, int len) {
     return send_buf_append(&conn_list[fd].repl->out, data, len);
 }
 
+// incremental replication is reactor only: appending here while a send of out is in
+// flight would realloc the buffer under io_uring. Full sync still works.
+int net_repl_broadcast(const char *data, int len) {
+    (void)data;
+    (void)len;
+
+    static int warned = 0;
+    for (int i = 0; i < MAX_CONN; i++) {
+        if (conn_list[i].repl != NULL) {
+            if (!warned) {
+                printf("proactor: incremental replication is not supported, use NET_SRC=src/reactor.c\n");
+                warned = 1;
+            }
+            return -1;
+        }
+    }
+    return 0; // no replicas: nothing to do
+}
+
 int proactor_start(unsigned short port, msg_handler handler, int master_fd) {
 
     int sockfd  = p_init_server(port);

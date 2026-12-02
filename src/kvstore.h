@@ -34,12 +34,20 @@ int net_start(unsigned short port, msg_handler handler, int master_fd);
 
 // fd of the connection whose lines the handler is running; set by the network layer
 extern int g_cur_fd;
+// 1 while the handler runs lines from the master (replica side); set by the network layer
+extern int g_cur_from_master;
+// 1 when this process runs as a replica (--replicaof)
+extern int g_is_replica;
 
 // replication output (network layer): mark fd as a replica connection, then queue bytes to it.
 // 0 ok, -1 on error
 int  net_repl_attach(int fd);
 int  net_repl_append(int fd, const char *data, int len);
 void net_repl_detach(int fd); // undo attach (drops anything queued)
+// queue data to every replica connection (sent once the current event batch is done).
+// A replica whose unsent output would exceed KVS_REPL_OUTBUF_MAX is disconnected.
+// Returns the number of replicas the data was queued to, -1 if not supported.
+int  net_repl_broadcast(const char *data, int len);
 
 typedef int (*kvs_traversal_cb)(const char *key, const char *value, void *ctx);
 
