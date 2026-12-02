@@ -3,4 +3,5 @@ out/
 
 dump.kvs
 append.aof
+repl.kvs
 *.tmp
