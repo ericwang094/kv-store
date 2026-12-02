@@ -10,7 +10,7 @@
 #define KVS_MAX_TOKENS 128
 
 #define KVS_RBUF_MAX 4096       // per-connection read buffer: the longest single command line
-#define KVS_RESPONSE_MAX 16384  // longest response produced by one handler call
+#define KVS_RESPONSE_MAX 16384  // 16K longest response produced by one handler call
 // NOTE: batch command requires batch response, so we need 64 bytes for the response. every response is one line. 
 // Only get will response with value length
 #define KVS_RESP_RESERVE 64     // response space that must be left before running another command
@@ -22,9 +22,32 @@
 // The rest (a partial line, or lines left for lack of response space) stays for the next call.
 typedef int (*msg_handler)(char *msg, int length, char *response, int *consumed);
 
-extern int reactor_start(unsigned short port, msg_handler handler);
-extern int proactor_start(unsigned short port, msg_handler handler);
+// Network layer: exactly one of reactor.c (epoll, the default) / proactor.c (io_uring) is
+// linked (NET_SRC in the Makefile). Both provide the same functions below.
+// master_fd: on a replica, the connection to the master after the full sync; -1 otherwise.
+// Only returns on error.
+extern int reactor_start(unsigned short port, msg_handler handler, int master_fd);
+extern int proactor_start(unsigned short port, msg_handler handler, int master_fd);
 extern int ntyco_start(unsigned short port, msg_handler handler);
+// whichever network layer is linked
+int net_start(unsigned short port, msg_handler handler, int master_fd);
+
+// fd of the connection whose lines the handler is running; set by the network layer
+extern int g_cur_fd;
+// 1 while the handler runs lines from the master (replica side); set by the network layer
+extern int g_cur_from_master;
+// 1 when this process runs as a replica (--replicaof)
+extern int g_is_replica;
+
+// replication output (network layer): mark fd as a replica connection, then queue bytes to it.
+// 0 ok, -1 on error
+int  net_repl_attach(int fd);
+int  net_repl_append(int fd, const char *data, int len);
+void net_repl_detach(int fd); // undo attach (drops anything queued)
+// queue data to every replica connection (sent once the current event batch is done).
+// A replica whose unsent output would exceed KVS_REPL_OUTBUF_MAX is disconnected.
+// Returns the number of replicas the data was queued to, -1 if not supported.
+int  net_repl_broadcast(const char *data, int len);
 
 typedef int (*kvs_traversal_cb)(const char *key, const char *value, void *ctx);
 

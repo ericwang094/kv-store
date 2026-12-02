@@ -1,10 +1,15 @@
 CC = gcc
 CFLAGS = -Wall -Wextra -g -Isrc
 
-SERVER_SRC = src/kvstore.c src/mem_pool/mem_pool.c src/proactor.c src/persistence/snapshot.c src/persistence/aof.c src/persistence/persist_util.c
-SERVER_HDR = src/kvstore.h src/mem_pool/mem_pool.h src/persistence/persist.h
+# network layer: src/reactor.c (epoll, default) or src/proactor.c (io_uring, needs liburing)
+#   make all NET_SRC=src/proactor.c
+NET_SRC ?= src/reactor.c
+NET_LIBS = $(if $(findstring proactor,$(NET_SRC)),-luring,)
 
-all: out/kvstore_array out/kvstore_hash out/kvstore_rb_tree out/kvstore_skiptable out/test_kv_store
+SERVER_SRC = src/kvstore.c src/mem_pool/mem_pool.c $(NET_SRC) src/persistence/snapshot.c src/persistence/aof.c src/persistence/persist_util.c src/replication/replication.c
+SERVER_HDR = src/kvstore.h src/mem_pool/mem_pool.h src/persistence/persist.h src/replication/repl.h
+
+all: out/kvstore_array out/kvstore_hash out/kvstore_rb_tree out/kvstore_skiptable out/test_kv_store out/test_replication
 
 # each engine only adds its own files
 out/kvstore_array: src/kv_engine/engine_array.c src/kvs_array.c
@@ -15,9 +20,13 @@ out/kvstore_skiptable: src/kv_engine/engine_skiptable.c src/kvs_skip_table.c
 # one recipe for all servers: out/kvstore_<engine>, this will combine with the above command
 out/kvstore_%: $(SERVER_SRC) $(SERVER_HDR)
 	@mkdir -p out
-	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ -luring
+	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ $(NET_LIBS)
 
-out/test_kv_store: tests/test_kv_store.c src/time_util.h src/time_util.c
+out/test_kv_store: tests/test_kv_store.c tests/net_util.c tests/net_util.h src/time_util.h src/time_util.c
+	@mkdir -p out
+	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@
+
+out/test_replication: tests/test_replication.c tests/net_util.c tests/net_util.h
 	@mkdir -p out
 	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@
 
