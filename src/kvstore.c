@@ -1,7 +1,10 @@
 #include "kvstore.h"
 #include "persistence/persist.h"
+#include "replication/repl.h"
 
 static mempool_t g_pool;
+
+int g_cur_fd = -1; // see kvstore.h
 
 void *kvs_malloc(mempool_t *m, size_t size) {
     void *ptr = memp_alloc(m, size);
@@ -27,6 +30,7 @@ const char *command[] = {
     "MOD",
     "EXIST",
     "SAVE",
+    "SYNC",
 };
 
 
@@ -39,6 +43,7 @@ enum {
     KVS_CMD_MOD,
     KVS_CMD_EXIST,
     KVS_CMD_SAVE,
+    KVS_CMD_SYNC,
 
     KVS_CMD_COUNT,
 };
@@ -84,6 +89,7 @@ static const int command_argc[] = {
     3, // MOD key value
     2, // EXIST key
     1, // SAVE
+    1, // SYNC (sent by a replica)
 };
 
 // SET key value
@@ -193,6 +199,13 @@ int kvs_filter_protocol(char **tokens, int count, char *response, int cap) {
                 length = kvs_reply(response, cap, "ERROR\r\n", NULL);
             }
             break;
+        case KVS_CMD_SYNC:
+            // on success the reply (FULLSYNC header + snapshot) goes to the connection's
+            // replication buffer, not to response, so length stays 0
+            if (kvs_repl_handle_sync(g_cur_fd) != 0) {
+                length = kvs_reply(response, cap, "ERROR\r\n", NULL);
+            }
+            break;
         default:
             length = kvs_reply(response, cap, "ERROR\r\n", NULL);
             break;
@@ -239,6 +252,7 @@ int kvs_protocol(char *msg, int length, char *response, int *consumed) {
         }
 
         int n;
+        int is_sync = count > 0 && strcmp(tokens[0], command[KVS_CMD_SYNC]) == 0;
         if (count < 0) {
             n = kvs_reply(response + out, KVS_RESPONSE_MAX - out, "ERROR\r\n", NULL);
         } else {
@@ -246,6 +260,13 @@ int kvs_protocol(char *msg, int length, char *response, int *consumed) {
         }
         if (n > 0) {
             out += n;
+        }
+
+        // a successful SYNC turns this connection into a replica link:
+        // nothing after it on this connection is run as a command
+        if (is_sync && n == 0) {
+            pos = length;
+            break;
         }
     }
 
@@ -267,9 +288,26 @@ int init_kvengine(void) {
     return kvs_engine_init(&g_pool);
 }
 
+static void kvs_shutdown(void) {
+    kvs_aof_close();
+    kvs_engine_destroy();
+    memp_destroy(&g_pool);
+}
+
+// master:  load dump.kvs + append.aof, then open the AOF
+// replica: skip the local files (the master's snapshot replaces them anyway),
+//          open the AOF (needed by kvs_aof_reset now and kvs_aof_append later), then full sync
 int main(int argc, char *argv[]) {
-    if (argc != 2) {
-        printf("Not enough arg\n");
+    int         is_replica  = 0;
+    const char *master_host = NULL;
+    int         master_port = 0;
+
+    if (argc == 5 && strcmp(argv[2], "--replicaof") == 0) {
+        is_replica  = 1;
+        master_host = argv[3];
+        master_port = atoi(argv[4]);
+    } else if (argc != 2) {
+        printf("usage: %s <port> [--replicaof <master_host> <master_port>]\n", argv[0]);
         return -1;
     }
 
@@ -279,39 +317,48 @@ int main(int argc, char *argv[]) {
         return -1;
     }
 
-    ret = kvs_snapshot_load(KVS_SNAPSHOT_PATH);
-    if (ret < 0) {
-        printf("refuse to start: %s is corrupt or unreadable\n", KVS_SNAPSHOT_PATH);
-        kvs_engine_destroy();
-        memp_destroy(&g_pool);
-        return -1;
-    }
+    if (!is_replica) {
+        ret = kvs_snapshot_load(KVS_SNAPSHOT_PATH);
+        if (ret < 0) {
+            printf("refuse to start: %s is corrupt or unreadable\n", KVS_SNAPSHOT_PATH);
+            kvs_shutdown();
+            return -1;
+        }
 
-    if (ret == 1) {
-        printf("No snapshot found, start with empty store.\n");
-    }
+        if (ret == 1) {
+            printf("No snapshot found, start with empty store.\n");
+        }
 
-    // replay must happen before kvs_aof_open, and goes straight to the engine,
-    // so replayed operations are not appended to the log again
-    ret = kvs_aof_load(KVS_AOF_PATH);
-    if (ret < 0) {
-        printf("refuse to start: %s is corrupt or unreadable\n", KVS_AOF_PATH);
-        kvs_engine_destroy();
-        memp_destroy(&g_pool);
-        return -1;
+        // replay must happen before kvs_aof_open, and goes straight to the engine,
+        // so replayed operations are not appended to the log again
+        ret = kvs_aof_load(KVS_AOF_PATH);
+        if (ret < 0) {
+            printf("refuse to start: %s is corrupt or unreadable\n", KVS_AOF_PATH);
+            kvs_shutdown();
+            return -1;
+        }
     }
 
     if (kvs_aof_open(KVS_AOF_PATH) != 0) {
         printf("refuse to start: cannot open %s\n", KVS_AOF_PATH);
-        kvs_engine_destroy();
-        memp_destroy(&g_pool);
+        kvs_shutdown();
         return -1;
     }
+
+    int master_fd = -1;
+    if (is_replica) {
+        master_fd = kvs_repl_replicaof(master_host, master_port);
+        if (master_fd < 0) {
+            printf("refuse to start: full sync from %s:%d failed\n", master_host, master_port);
+            kvs_shutdown();
+            return -1;
+        }
+    }
+
     // reactor_start(port, kvs_protocol);
     // ntyco_start(port, kvs_protocol);
-    proactor_start(port, kvs_protocol);
+    proactor_start(port, kvs_protocol, master_fd);
 
-    kvs_engine_destroy();
-    memp_destroy(&g_pool);
+    kvs_shutdown();
+    return -1; // proactor_start only returns on error
 }
-

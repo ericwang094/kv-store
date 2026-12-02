@@ -20,18 +20,7 @@
 - 完成 `.ai/batch-command-pipeline.md`：按行执行 + 每个连接的半行缓冲（`rbuf`/`rlen`）+ 部分发送处理。
 
 ### 阶段 1：全量同步
-- 新文件 `src/replication/replication.c` + `src/replication/repl.h`，加入 Makefile 的 `SERVER_SRC`/`SERVER_HDR`。
-- **master 端**（`kvs_filter_protocol` 新增 `SYNC` 命令）：
-  - 调用 `kvs_snapshot_save("repl.kvs")`，用单独的路径，**不调用** `kvs_aof_reset`（不影响本地持久化）。
-  - 读出文件内容，写入这个连接的输出缓冲区：`FULLSYNC <len>\r\n` + 内容。
-  - 把这个 fd 标记为 replica，加入 replica 列表。
-  - 服务器是单线程的，快照生成期间不会插入写操作，所以快照对应的时间点是确定的。
-- **replica 端**：
-  - 启动时（加载完本地快照和 AOF 之后）阻塞 `connect` master，发送 `SYNC`，阻塞读 `FULLSYNC <len>` 和快照内容，写到 `repl.kvs`。
-  - 清空引擎：`kvs_engine_destroy()` + `kvs_engine_init(&g_pool)`（现有引擎没有 clear 接口，先 destroy 再 init）。
-  - `kvs_snapshot_load("repl.kvs")`，然后执行一次本地 `SAVE` 流程（`kvs_snapshot_save(KVS_SNAPSHOT_PATH)` + `kvs_aof_reset()`），让本地持久化和 master 对齐。
-  - 把 master fd 交给 proactor，注册 recv，并标记为 `CONN_MASTER`。
-  - 全量同步用阻塞 IO 完成，简单可靠；之后的增量阶段走 io_uring。
+- 这一阶段的 plan 在 `replication-phase1.md` 中
 
 ### 阶段 2：增量传播
 - **master 端**：

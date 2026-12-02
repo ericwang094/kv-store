@@ -10,7 +10,7 @@
 #define KVS_MAX_TOKENS 128
 
 #define KVS_RBUF_MAX 4096       // per-connection read buffer: the longest single command line
-#define KVS_RESPONSE_MAX 16384  // longest response produced by one handler call
+#define KVS_RESPONSE_MAX 16384  // 16K longest response produced by one handler call
 // NOTE: batch command requires batch response, so we need 64 bytes for the response. every response is one line. 
 // Only get will response with value length
 #define KVS_RESP_RESERVE 64     // response space that must be left before running another command
@@ -23,8 +23,18 @@
 typedef int (*msg_handler)(char *msg, int length, char *response, int *consumed);
 
 extern int reactor_start(unsigned short port, msg_handler handler);
-extern int proactor_start(unsigned short port, msg_handler handler);
+// master_fd: on a replica, the connection to the master after the full sync; -1 otherwise
+extern int proactor_start(unsigned short port, msg_handler handler, int master_fd);
 extern int ntyco_start(unsigned short port, msg_handler handler);
+
+// fd of the connection whose lines the handler is running; set by the network layer
+extern int g_cur_fd;
+
+// replication output (proactor.c): mark fd as a replica connection, then queue bytes to it.
+// 0 ok, -1 on error
+int  proactor_repl_attach(int fd);
+int  proactor_repl_append(int fd, const char *data, int len);
+void proactor_repl_detach(int fd); // undo attach (drops anything queued)
 
 typedef int (*kvs_traversal_cb)(const char *key, const char *value, void *ctx);
 

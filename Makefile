@@ -1,10 +1,10 @@
 CC = gcc
 CFLAGS = -Wall -Wextra -g -Isrc
 
-SERVER_SRC = src/kvstore.c src/mem_pool/mem_pool.c src/proactor.c src/persistence/snapshot.c src/persistence/aof.c src/persistence/persist_util.c
-SERVER_HDR = src/kvstore.h src/mem_pool/mem_pool.h src/persistence/persist.h
+SERVER_SRC = src/kvstore.c src/mem_pool/mem_pool.c src/proactor.c src/persistence/snapshot.c src/persistence/aof.c src/persistence/persist_util.c src/replication/replication.c
+SERVER_HDR = src/kvstore.h src/mem_pool/mem_pool.h src/persistence/persist.h src/replication/repl.h
 
-all: out/kvstore_array out/kvstore_hash out/kvstore_rb_tree out/kvstore_skiptable out/test_kv_store
+all: out/kvstore_array out/kvstore_hash out/kvstore_rb_tree out/kvstore_skiptable out/test_kv_store out/test_replication
 
 # each engine only adds its own files
 out/kvstore_array: src/kv_engine/engine_array.c src/kvs_array.c
@@ -17,7 +17,11 @@ out/kvstore_%: $(SERVER_SRC) $(SERVER_HDR)
 	@mkdir -p out
 	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ -luring
 
-out/test_kv_store: tests/test_kv_store.c src/time_util.h src/time_util.c
+out/test_kv_store: tests/test_kv_store.c tests/net_util.c tests/net_util.h src/time_util.h src/time_util.c
+	@mkdir -p out
+	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@
+
+out/test_replication: tests/test_replication.c tests/net_util.c tests/net_util.h
 	@mkdir -p out
 	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@
 
