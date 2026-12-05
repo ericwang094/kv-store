@@ -18,8 +18,9 @@
 int kvs_repl_handle_sync(int fd);
 
 /**
- * master side: send a write that just changed the engine to every replica,
+ * master side: send a write that just changed an engine to every replica,
  * as the command line "<cmd> <key> [<value>]\r\n" (value NULL for DEL).
+ * cmd is the command that ran, e.g. "HSET" or "RBDEL": its prefix tells the replica the engine.
  */
 void kvs_repl_propagate(const char *cmd, const char *key, const char *value);
 

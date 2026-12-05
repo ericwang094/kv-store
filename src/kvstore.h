@@ -59,12 +59,11 @@ typedef struct kvs_array_item_s {
 } kvs_array_item_t;
 
 typedef struct kvs_array_s {
-
     kvs_array_item_t *table;
-    int               kvs_array_size;
-    mempool_t        *pool;
-    int               idx;
-    int               total;
+    int               kvs_array_size; // number of slots
+    mempool_t        *pool;           // pool for key/value strings
+    int               total;          // high-water mark: every slot at or after it is empty
+    int               count;          // number of keys stored
 } kvs_array_t;
 
 /**
@@ -79,7 +78,8 @@ int   kvs_array_set(kvs_array_t *inst, char *key, char *value);
 char *kvs_array_get(kvs_array_t *inst, char *key);
 int   kvs_array_del(kvs_array_t *inst, char *key);
 int   kvs_array_mod(kvs_array_t *inst, char *key, char *value);
-int   kvs_array_exists(kvs_array_t *inst, char *key);
+int   kvs_array_exist(kvs_array_t *inst, char *key);
+int   kvs_array_count(kvs_array_t *inst);
 int   kvs_array_traversal(kvs_array_t *inst, kvs_traversal_cb cb, void *ctx);
 
 // rbtree
@@ -192,16 +192,31 @@ int   kvs_hash_exist(kvs_hash_t *hash, char *key);
 int   kvs_hash_count(kvs_hash_t *hash);
 int   kvs_hash_traversal(kvs_hash_t *hash, kvs_traversal_cb cb, void *ctx);
 
-// engine interface: exactly one engine_xxx.c provides these
-int kvs_engine_init(mempool_t *m);
-void kvs_engine_destroy(void);
-int kvs_engine_set(char *key, char *value);
-char *kvs_engine_get(char *key);
-int kvs_engine_del(char *key);
-int kvs_engine_mod(char *key, char *value);
-int kvs_engine_exist(char *key);
-int kvs_engine_traversal(kvs_traversal_cb cb, void *ctx);
-const char *kvs_engine_name(void);
+// engine interface (kv_engine/engine.c): all four engines live in one process, each with
+// its own key space. eng picks one; clients pick it with the command prefix (A / H / RB / S).
+enum {
+    KVS_ENGINE_START = 0,
+
+    KVS_ENGINE_ARRAY = KVS_ENGINE_START,
+    KVS_ENGINE_HASH,
+    KVS_ENGINE_RBTREE,
+    KVS_ENGINE_SKIPLIST,
+
+    KVS_ENGINE_END,
+};
+
+// create all four engines on pool m. 0 ok, -1 on error (nothing left created)
+int   kvs_engine_init(mempool_t *m);
+void  kvs_engine_destroy(void);
+// same return values as the engines: < 0 error (also for a bad eng), 0 ok,
+// > 0 already exists (set) / not exist (del, mod, exist)
+int   kvs_engine_set(int eng, char *key, char *value);
+char *kvs_engine_get(int eng, char *key); // NULL if not stored or bad eng
+int   kvs_engine_del(int eng, char *key);
+int   kvs_engine_mod(int eng, char *key, char *value);
+int   kvs_engine_exist(int eng, char *key);
+int   kvs_engine_traversal(int eng, kvs_traversal_cb cb, void *ctx);
+const char *kvs_engine_name(int eng); // "array" / "hash" / "rbtree" / "skiplist", NULL if bad eng
 
 
 // general

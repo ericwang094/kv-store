@@ -29,30 +29,67 @@ void kvs_free(mempool_t *m, void *ptr) {
     }
 }
 
-const char *command[] = {
-    "SET",
-    "GET",
-    "DEL",
-    "MOD",
-    "EXIST",
-    "SAVE",
-    "SYNC",
-};
-
-
 enum {
-    KVS_CMD_START = 0,
+    KVS_OP_START = 0,
 
-    KVS_CMD_SET = KVS_CMD_START,
-    KVS_CMD_GET,
-    KVS_CMD_DEL,
-    KVS_CMD_MOD,
-    KVS_CMD_EXIST,
-    KVS_CMD_SAVE,
-    KVS_CMD_SYNC,
+    KVS_OP_SET = KVS_OP_START,
+    KVS_OP_GET,
+    KVS_OP_DEL,
+    KVS_OP_MOD,
+    KVS_OP_EXIST,
+    KVS_OP_SAVE,
+    KVS_OP_SYNC,
 
-    KVS_CMD_COUNT,
+    KVS_OP_END,
 };
+
+struct kvs_command {
+    const char *name;
+    int         op;
+    int         engine; // KVS_ENGINE_xxx; -1 for commands that are not about one engine
+    int         argc;   // token count, including the command name
+};
+
+// the prefix picks the engine: A array, H hash, RB rbtree, S skiplist
+static const struct kvs_command commands[] = {
+    {"ASET",    KVS_OP_SET,   KVS_ENGINE_ARRAY,    3},
+    {"AGET",    KVS_OP_GET,   KVS_ENGINE_ARRAY,    2},
+    {"ADEL",    KVS_OP_DEL,   KVS_ENGINE_ARRAY,    2},
+    {"AMOD",    KVS_OP_MOD,   KVS_ENGINE_ARRAY,    3},
+    {"AEXIST",  KVS_OP_EXIST, KVS_ENGINE_ARRAY,    2},
+
+    {"HSET",    KVS_OP_SET,   KVS_ENGINE_HASH,     3},
+    {"HGET",    KVS_OP_GET,   KVS_ENGINE_HASH,     2},
+    {"HDEL",    KVS_OP_DEL,   KVS_ENGINE_HASH,     2},
+    {"HMOD",    KVS_OP_MOD,   KVS_ENGINE_HASH,     3},
+    {"HEXIST",  KVS_OP_EXIST, KVS_ENGINE_HASH,     2},
+
+    {"RBSET",   KVS_OP_SET,   KVS_ENGINE_RBTREE,   3},
+    {"RBGET",   KVS_OP_GET,   KVS_ENGINE_RBTREE,   2},
+    {"RBDEL",   KVS_OP_DEL,   KVS_ENGINE_RBTREE,   2},
+    {"RBMOD",   KVS_OP_MOD,   KVS_ENGINE_RBTREE,   3},
+    {"RBEXIST", KVS_OP_EXIST, KVS_ENGINE_RBTREE,   2},
+
+    {"SSET",    KVS_OP_SET,   KVS_ENGINE_SKIPLIST, 3},
+    {"SGET",    KVS_OP_GET,   KVS_ENGINE_SKIPLIST, 2},
+    {"SDEL",    KVS_OP_DEL,   KVS_ENGINE_SKIPLIST, 2},
+    {"SMOD",    KVS_OP_MOD,   KVS_ENGINE_SKIPLIST, 3},
+    {"SEXIST",  KVS_OP_EXIST, KVS_ENGINE_SKIPLIST, 2},
+
+    {"SAVE",    KVS_OP_SAVE,  -1,                  1}, // all engines
+    {"SYNC",    KVS_OP_SYNC,  -1,                  1}, // sent by a replica
+};
+
+#define KVS_COMMAND_COUNT ((int)(sizeof(commands) / sizeof(commands[0])))
+
+static const struct kvs_command *kvs_find_command(const char *name) {
+    for (int i = 0; i < KVS_COMMAND_COUNT; i++) {
+        if (strcmp(name, commands[i].name) == 0) {
+            return &commands[i];
+        }
+    }
+    return NULL;
+}
 
 // split one line into tokens. Returns the token count, -1 if there are more than KVS_MAX_TOKENS
 int kvs_split_token(char *msg, char *tokens[]) {
@@ -87,80 +124,70 @@ static int kvs_reply(char *response, int cap, const char *fmt, const char *arg) 
     return n;
 }
 
-// minimum token count (including the command name) for each command
-static const int command_argc[] = {
-    3, // SET key value
-    2, // GET key
-    2, // DEL key
-    3, // MOD key value
-    2, // EXIST key
-    1, // SAVE
-    1, // SYNC (sent by a replica)
-};
+// reply to a SET / DEL / MOD from the engine's return value.
+// positive: SET -> the key already exists, DEL / MOD -> the key does not exist
+static int kvs_reply_write(char *response, int cap, int ret, const char *positive) {
+    if (ret < 0) {
+        return kvs_reply(response, cap, "ERROR\r\n", NULL);
+    }
+    if (ret == 0) {
+        return kvs_reply(response, cap, "OK\r\n", NULL);
+    }
+    return kvs_reply(response, cap, positive, NULL);
+}
 
-// SET key value
-// tokens[0]: SET
-// tokens[1]: Key
-// tokens[2]: Value
+// HSET key value
+// tokens[0]: command, e.g. HSET
+// tokens[1]: key
+// tokens[2]: value
 // cap: space left in response
 int kvs_filter_protocol(char **tokens, int count, char *response, int cap) {
     if (tokens == NULL || count <= 0 || tokens[0] == NULL || response == NULL || cap <= 0) {
         return -1;
     }
 
-    int cmd = KVS_CMD_START;
-    for (cmd = KVS_CMD_START; cmd < KVS_CMD_COUNT; cmd++) {
-        if (strcmp(tokens[0], command[cmd]) == 0) {
-            break;
-        }
-    }
-
     // unknown command, or wrong number of arguments
-    if (cmd == KVS_CMD_COUNT || count != command_argc[cmd]) {
+    const struct kvs_command *cmd = kvs_find_command(tokens[0]);
+    if (cmd == NULL || count != cmd->argc) {
         return kvs_reply(response, cap, "ERROR\r\n", NULL);
     }
 
     if (g_is_replica) {
         // no cascading: a replica does not serve SYNC
-        if (cmd == KVS_CMD_SYNC) {
+        if (cmd->op == KVS_OP_SYNC) {
             return kvs_reply(response, cap, "ERROR\r\n", NULL);
         }
         // writes only come from the master; clients may only read
         if (!g_cur_from_master &&
-            (cmd == KVS_CMD_SET || cmd == KVS_CMD_MOD || cmd == KVS_CMD_DEL || cmd == KVS_CMD_SAVE)) {
+            (cmd->op == KVS_OP_SET || cmd->op == KVS_OP_MOD || cmd->op == KVS_OP_DEL || cmd->op == KVS_OP_SAVE)) {
             return kvs_reply(response, cap, "ERROR READONLY\r\n", NULL);
         }
     }
 
     int   length = 0;
     int   ret    = 0;
+    int   eng    = cmd->engine;
     char *key    = tokens[1];
     char *value  = tokens[2];
 
-    switch(cmd) {
-        case KVS_CMD_SET:
-            ret = kvs_engine_set(key, value);
+    switch (cmd->op) {
+        case KVS_OP_SET:
+            ret = kvs_engine_set(eng, key, value);
 
             // the engine changed: replicas must change too, even if the AOF write below fails
             if (ret == 0) {
-                kvs_repl_propagate("SET", key, value);
+                kvs_repl_propagate(cmd->name, key, value);
             }
 
             // save aof file
-            if (ret == 0 && kvs_aof_append(KVS_AOF_OP_SET, key, value) < 0) {
+            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_SET, key, value) < 0) {
                 ret = -1;
             }
 
-            if (ret < 0) {
-                length = kvs_reply(response, cap, "ERROR\r\n", NULL);
-            } else if (ret == 0) {
-                length = kvs_reply(response, cap, "OK\r\n", NULL);
-            } else {
-                length = kvs_reply(response, cap, "EXIST\r\n", NULL);
-            }
+            length = kvs_reply_write(response, cap, ret, "EXIST\r\n");
             break;
-        case KVS_CMD_GET: {
-            char *result = kvs_engine_get(key);
+        case KVS_OP_GET: {
+            char *result = kvs_engine_get(eng, key);
 
             if (result == NULL) {
                 length = kvs_reply(response, cap, "NO EXIST\r\n", NULL);
@@ -170,46 +197,34 @@ int kvs_filter_protocol(char **tokens, int count, char *response, int cap) {
             }
             break;
         }
-        case KVS_CMD_DEL:
-            ret = kvs_engine_del(key);
+        case KVS_OP_DEL:
+            ret = kvs_engine_del(eng, key);
 
             if (ret == 0) {
-                kvs_repl_propagate("DEL", key, NULL);
+                kvs_repl_propagate(cmd->name, key, NULL);
             }
 
-            if (ret == 0 && kvs_aof_append(KVS_AOF_OP_DEL, key, NULL) < 0) {
+            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_DEL, key, NULL) < 0) {
                 ret = -1;
             }
 
-            if (ret < 0) {
-                length = kvs_reply(response, cap, "ERROR\r\n", NULL);
-            } else if (ret == 0) {
-                length = kvs_reply(response, cap, "OK\r\n", NULL);
-            } else {
-                length = kvs_reply(response, cap, "NO EXIST\r\n", NULL);
-            }
+            length = kvs_reply_write(response, cap, ret, "NO EXIST\r\n");
             break;
-        case KVS_CMD_MOD:
-            ret = kvs_engine_mod(key, value);
+        case KVS_OP_MOD:
+            ret = kvs_engine_mod(eng, key, value);
 
             if (ret == 0) {
-                kvs_repl_propagate("MOD", key, value);
+                kvs_repl_propagate(cmd->name, key, value);
             }
 
-            if (ret == 0 && kvs_aof_append(KVS_AOF_OP_MOD, key, value) < 0) {
+            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_MOD, key, value) < 0) {
                 ret = -1;
             }
 
-            if (ret < 0) {
-                length = kvs_reply(response, cap, "ERROR\r\n", NULL);
-            } else if (ret == 0) {
-                length = kvs_reply(response, cap, "OK\r\n", NULL);
-            } else {
-                length = kvs_reply(response, cap, "NO EXIST\r\n", NULL);
-            }
+            length = kvs_reply_write(response, cap, ret, "NO EXIST\r\n");
             break;
-        case KVS_CMD_EXIST:
-            ret = kvs_engine_exist(key);
+        case KVS_OP_EXIST:
+            ret = kvs_engine_exist(eng, key);
 
             if (ret == 0) {
                 length = kvs_reply(response, cap, "EXIST\r\n", NULL);
@@ -217,7 +232,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, int cap) {
                 length = kvs_reply(response, cap, "NO EXIST\r\n", NULL);
             }
             break;
-        case KVS_CMD_SAVE:
+        case KVS_OP_SAVE:
             ret = kvs_snapshot_save(KVS_SNAPSHOT_PATH);
             // order matters: the log is cleared only after the snapshot is safely on disk.
             // a crash in between just replays the full log on top of the snapshot, which is correct
@@ -230,7 +245,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, int cap) {
                 length = kvs_reply(response, cap, "ERROR\r\n", NULL);
             }
             break;
-        case KVS_CMD_SYNC:
+        case KVS_OP_SYNC:
             // on success the reply (FULLSYNC header + snapshot) goes to the connection's
             // replication buffer, not to response, so length stays 0
             if (kvs_repl_handle_sync(g_cur_fd) != 0) {
@@ -283,7 +298,7 @@ int kvs_protocol(char *msg, int length, char *response, int *consumed) {
         }
 
         int n;
-        int is_sync = count > 0 && strcmp(tokens[0], command[KVS_CMD_SYNC]) == 0;
+        int is_sync = count > 0 && strcmp(tokens[0], "SYNC") == 0;
         if (count < 0) {
             n = kvs_reply(response + out, KVS_RESPONSE_MAX - out, "ERROR\r\n", NULL);
         } else {
@@ -313,7 +328,11 @@ int init_kvengine(void) {
                g_cfg.mempool_size, g_cfg.mempool_block_size, mem_ret);
         return -1;
     }
-    printf("Init KV engine: %s\n", kvs_engine_name());
+    printf("Init KV engines:");
+    for (int i = KVS_ENGINE_START; i < KVS_ENGINE_END; i++) {
+        printf(" %s", kvs_engine_name(i));
+    }
+    printf("\n");
     return kvs_engine_init(&g_pool);
 }
 

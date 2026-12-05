@@ -15,15 +15,20 @@
 
 
 typedef enum {
-    AOF_READ_OK = 0,   // read an entry
-    AOF_READ_END,      // clean and end of file
+    AOF_READ_START = 0,
+
+    AOF_READ_OK = AOF_READ_START, // read an entry
+    AOF_READ_EOF,      // clean and end of file
     AOF_READ_TORN,     // file ends in the middle of a record
     AOF_READ_CORRUPT,  // complete but invalid record
     AOF_READ_ERROR,    // read error or out of memory
+
+    AOF_READ_END,      // end marker, not a status
 } aof_read_status_t;
 
 typedef struct {
     uint8_t op;
+    uint8_t engine;
     char *key;
     char *value;
 } aof_record_t;
@@ -79,7 +84,7 @@ int kvs_aof_open(const char *path) {
     return 0;
 }
 
-int kvs_aof_append(uint8_t op, const char *key, const char *value) {
+int kvs_aof_append(uint8_t engine, uint8_t op, const char *key, const char *value) {
     if (g_aof_fd < 0) {
         return 0;
     }
@@ -94,7 +99,7 @@ int kvs_aof_append(uint8_t op, const char *key, const char *value) {
 
     uint32_t klen = strlen(key);
     uint32_t vlen = strlen(value);
-    size_t need = 1 + 4 + klen + 4 + vlen + 4;
+    size_t need = 1 + 1 + 4 + klen + 4 + vlen + 4;
 
     unsigned char stack_buf[512];
     unsigned char *buf = need <= sizeof(stack_buf) ? stack_buf : malloc(need);  // only malloc if the buffer size is greater than needed size
@@ -106,6 +111,9 @@ int kvs_aof_append(uint8_t op, const char *key, const char *value) {
 
     // op byte 
     *p++ = op;
+
+    // engine byte
+    *p++ = engine;
 
     // klen byte
     memcpy(p, &klen, 4);
@@ -212,16 +220,27 @@ static aof_read_status_t aof_read_record(FILE *fp, aof_record_t *rec) {
     // op is the first char, if we can't get anything, meaning EOF or error
     int c = fgetc(fp);
     if (c == EOF) {
-        return ferror(fp) ? AOF_READ_ERROR : AOF_READ_END;
+        return ferror(fp) ? AOF_READ_ERROR : AOF_READ_EOF;
     }
     rec->op = (uint8_t)c;
 
-    if (rec->op < KVS_AOF_OP_SET || rec->op > KVS_AOF_OP_DEL) {
+    if (rec->op >= KVS_AOF_OP_END) { // op is unsigned: never below KVS_AOF_OP_START (0)
         return AOF_READ_CORRUPT;
     }
 
-    // crc must be accumulated in the same order kvs_aof_append writes: op, klen, key, vlen, value
+    c = fgetc(fp);
+    if (c == EOF) {
+        return short_read_status(fp);
+    }
+    rec->engine = (uint8_t)c;
+
+    if (rec->engine >= KVS_ENGINE_END) {
+        return AOF_READ_CORRUPT;
+    }
+
+    // crc must be accumulated in the same order kvs_aof_append writes: op, engine, klen, key, vlen, value
     uint32_t crc = crc32_update(0, &rec->op, 1);
+    crc = crc32_update(crc, &rec->engine, 1);
 
     aof_read_status_t st = read_field(fp, &rec->key, &crc);
     if (st != AOF_READ_OK) {
@@ -253,11 +272,11 @@ static aof_read_status_t aof_read_record(FILE *fp, aof_record_t *rec) {
 static int aof_apply(const aof_record_t *rec) {
     switch(rec->op) {
         case KVS_AOF_OP_SET:
-            return kvs_engine_set(rec->key, rec->value);
+            return kvs_engine_set(rec->engine, rec->key, rec->value);
         case KVS_AOF_OP_MOD:
-            return kvs_engine_mod(rec->key, rec->value);
+            return kvs_engine_mod(rec->engine, rec->key, rec->value);
         case KVS_AOF_OP_DEL:
-            return kvs_engine_del(rec->key);
+            return kvs_engine_del(rec->engine, rec->key);
     }
     return -1;
 }
@@ -327,7 +346,7 @@ int kvs_aof_load(const char *path) {
         aof_record_t rec;
         aof_read_status_t st = aof_read_record(fp, &rec);
 
-        if (st == AOF_READ_END) {
+        if (st == AOF_READ_EOF) {
             break;
         }
         if (st == AOF_READ_TORN) {

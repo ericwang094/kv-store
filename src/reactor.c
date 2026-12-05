@@ -412,6 +412,7 @@ static void on_readable(struct conn_info *conn) {
     conn->rlen += n;
 
     if (conn->is_master_link) {
+        // replica run this
         run_master_stream(conn);
         return;
     }

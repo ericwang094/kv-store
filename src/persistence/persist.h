@@ -13,10 +13,11 @@ int read_exact(FILE *fp, void *buf, size_t n);
 // ------- SNAPSHOT -----
 
 /**
-* Format of the snapshot file save format
+* Format of the snapshot file (version 2)
 * [magic "KVS1"][version u8][count u32]
-*  [klen u32][key bytes][vlen u32][value bytes]
-* [checksum u32]
+*  [engine u8][klen u32][key bytes][vlen u32][value bytes]   x count, all engines
+* [checksum u32]   crc of every record byte (engine .. value)
+* engine is KVS_ENGINE_xxx (kvstore.h). Version 1 files (no engine byte) are refused.
 */
 
 // 0 replayed, 1 file does not exist <0 error
@@ -25,7 +26,7 @@ int kvs_snapshot_load(const char *path);
 
 #define KVS_SNAPSHOT_PATH "dump.kvs"
 #define KVS_SNAPSHOT_MAGIC "KVS1"
-#define KVS_SNAPSHOT_VERSION 1
+#define KVS_SNAPSHOT_VERSION 2
 #define KVS_SNAPSHOT_MAX_LEN  (1u << 20)  // limit key/value to be 1M,
 
 // 0 success, < 0 error
@@ -36,27 +37,33 @@ int kvs_snapshot_save(const char *path);
 // ------ AOF ------
 /**
  * [magic "KAOF" 4B][version u8]
- *   [op u8][klen u32][key][vlen u32][value][crc u32]
+ *   [op u8][engine u8][klen u32][key][vlen u32][value][crc u32]
  * crc covers op .. value of that one record. DEL has vlen = 0.
+ * engine is KVS_ENGINE_xxx (kvstore.h). Version 1 files (no engine byte) are refused.
  */
 
 #define KVS_AOF_PATH "append.aof"
 #define KVS_AOF_MAGIC "KAOF"
-#define KVS_AOF_VERSION 1
+#define KVS_AOF_VERSION 2
 #define KVS_AOF_HEADER_SIZE 5  // magic(4) + version(1)
 
+// the op byte of an AOF record: these values are stored on disk
 enum {
-    KVS_AOF_OP_SET = 1,
-    KVS_AOF_OP_MOD = 2,
-    KVS_AOF_OP_DEL = 3,
+    KVS_AOF_OP_START = 0,
+
+    KVS_AOF_OP_SET = KVS_AOF_OP_START,
+    KVS_AOF_OP_MOD,
+    KVS_AOF_OP_DEL,
+
+    KVS_AOF_OP_END,
 };
 
 // open for appending, create with a header if is missing. 0 ok, < 0 error
 int kvs_aof_open(const char *path);
 
-// append one record and fsync. value is NULL for DEL.
+// append one record (op on engine) and fsync. value is NULL for DEL.
 // 0 ok, < 0 write fail
-int kvs_aof_append(uint8_t, const char *key, const char *value);
+int kvs_aof_append(uint8_t engine, uint8_t op, const char *key, const char *value);
 void kvs_aof_close(void);
 
 // drop all records, keep the header. Call ONLY after a snapshot save succeeded.
