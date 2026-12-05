@@ -1,4 +1,5 @@
 #include "kvstore.h"
+#include "config/config.h"
 #include "persistence/persist.h"
 #include "replication/repl.h"
 
@@ -9,6 +10,9 @@ int g_cur_from_master   = 0;
 int g_is_replica        = 0;
 
 void *kvs_malloc(mempool_t *m, size_t size) {
+    if (size > m->block_size) {
+        return malloc(size); // bigger than a pool block: normal, no warning
+    }
     void *ptr = memp_alloc(m, size);
     if (ptr == NULL) {
         printf("Failed to allocate a memory from memp.\n");
@@ -302,13 +306,11 @@ int kvs_protocol(char *msg, int length, char *response, int *consumed) {
 }
 
 int init_kvengine(void) {
-
-    // total mempool 10 * 1MB, each block is 128 byte 
-    int memp_size = 10 * (1 << 20); 
-    int memp_block_size = 128;
-
-    int mem_ret = memp_create(&g_pool, memp_size, memp_block_size);
+    // pool sizes come from the config file (see config/config.h)
+    int mem_ret = memp_create(&g_pool, g_cfg.mempool_size, g_cfg.mempool_block_size);
     if (mem_ret != 0) {
+        printf("cannot create memory pool (%zu bytes, %zu-byte blocks): %d\n",
+               g_cfg.mempool_size, g_cfg.mempool_block_size, mem_ret);
         return -1;
     }
     printf("Init KV engine: %s\n", kvs_engine_name());
@@ -328,15 +330,33 @@ int main(int argc, char *argv[]) {
     int         is_replica  = 0;
     const char *master_host = NULL;
     int         master_port = 0;
+    const char *config_path = NULL;
 
-    if (argc == 5 && strcmp(argv[2], "--replicaof") == 0) {
-        is_replica  = 1;
-        master_host = argv[3];
-        master_port = atoi(argv[4]);
-    } else if (argc != 2) {
-        printf("usage: %s <port> [--replicaof <master_host> <master_port>]\n", argv[0]);
+    int args_ok = argc >= 2;
+    for (int i = 2; args_ok && i < argc; i++) {
+        if (strcmp(argv[i], "--replicaof") == 0 && i + 2 < argc) {
+            is_replica  = 1;
+            master_host = argv[i + 1];
+            master_port = atoi(argv[i + 2]);
+            i += 2;
+        } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            config_path = argv[i + 1];
+            i += 1;
+        } else {
+            args_ok = 0;
+        }
+    }
+    if (!args_ok) {
+        printf("usage: %s <port> [--config <file>] [--replicaof <master_host> <master_port>]\n", argv[0]);
         return -1;
     }
+
+    // --config must exist; the default kvstore.conf is optional
+    if (kvs_config_load(config_path ? config_path : KVS_CONFIG_PATH, config_path != NULL) != 0) {
+        printf("refuse to start: bad config\n");
+        return -1;
+    }
+    printf("config: mempool-size %zu, mempool-block-size %zu\n", g_cfg.mempool_size, g_cfg.mempool_block_size);
 
     int port     = atoi(argv[1]);
     g_is_replica = is_replica;

@@ -6,8 +6,8 @@ CFLAGS = -Wall -Wextra -g -Isrc
 NET_SRC ?= src/reactor.c
 NET_LIBS = $(if $(findstring proactor,$(NET_SRC)),-luring,)
 
-SERVER_SRC = src/kvstore.c src/mem_pool/mem_pool.c $(NET_SRC) src/persistence/snapshot.c src/persistence/aof.c src/persistence/persist_util.c src/replication/replication.c
-SERVER_HDR = src/kvstore.h src/mem_pool/mem_pool.h src/persistence/persist.h src/replication/repl.h
+SERVER_SRC = src/kvstore.c src/mem_pool/mem_pool.c $(NET_SRC) src/persistence/snapshot.c src/persistence/aof.c src/persistence/persist_util.c src/replication/replication.c src/config/config.c
+SERVER_HDR = src/kvstore.h src/mem_pool/mem_pool.h src/persistence/persist.h src/replication/repl.h src/config/config.h
 
 all: out/kvstore_array out/kvstore_hash out/kvstore_rb_tree out/kvstore_skiptable out/test_kv_store out/test_replication
 
