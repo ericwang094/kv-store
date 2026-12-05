@@ -205,9 +205,12 @@ enum {
     KVS_ENGINE_END,
 };
 
-// create all four engines on pool m. 0 ok, -1 on error (nothing left created)
-int   kvs_engine_init(mempool_t *m);
-void  kvs_engine_destroy(void);
+struct kvs_config; // config/config.h
+
+// create all four engines, each with its own memory pool sized by cfg->pool[eng].
+// 0 ok, -1 on error (nothing left created)
+int   kvs_engine_init(const struct kvs_config *cfg);
+void  kvs_engine_destroy(void); // every engine, then its pool
 // same return values as the engines: < 0 error (also for a bad eng), 0 ok,
 // > 0 already exists (set) / not exist (del, mod, exist)
 int   kvs_engine_set(int eng, char *key, char *value);

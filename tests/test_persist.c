@@ -6,6 +6,7 @@
 
 #include "kvstore.h"
 #include "persistence/persist.h"
+#include "config/config.h"
 
 /*
  * kvs_malloc / kvs_free live in kvstore.c, which also has main() and needs
@@ -46,17 +47,19 @@ void kvs_free(mempool_t *m, void *ptr) {
 #define OFF_FIRST_KLEN 10
 #define OFF_FIRST_KEY 14
 
-static mempool_t pool;
-
 static void setup(void) {
-    // block size 32: strings of 32 bytes or more fall back to malloc
-    assert(memp_create(&pool, 1 << 20, 32) == 0);
-    assert(kvs_engine_init(&pool) == 0);
+    // every engine gets its own 1 MB pool with 32-byte blocks:
+    // strings of 32 bytes or more fall back to malloc
+    struct kvs_config cfg;
+    for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
+        cfg.pool[eng].mempool_size       = 1 << 20;
+        cfg.pool[eng].mempool_block_size = 32;
+    }
+    assert(kvs_engine_init(&cfg) == 0);
 }
 
 static void teardown(void) {
-    kvs_engine_destroy();
-    memp_destroy(&pool);
+    kvs_engine_destroy(); // engines and their pools
 }
 
 // throw away everything in memory, as if the server was restarted

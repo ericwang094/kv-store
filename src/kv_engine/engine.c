@@ -1,7 +1,9 @@
 #include "kvstore.h"
+#include "config/config.h"
 
 /*
- * All four engines in one process. Each has one static instance and a row in engines[];
+ * All four engines in one process. Each has one static instance, its own memory pool
+ * (pools[eng], sized by the config) and a row in engines[];
  * kvs_engine_xxx(eng, ...) dispatches through that row. The small wrappers below bind an
  * instance to the generic signature (calling through a cast function pointer would be UB).
  */
@@ -10,6 +12,9 @@ static kvs_array_t    g_array;
 static kvs_hash_t     g_hash;
 static kvs_rbtree_t   g_rbtree;
 static kvs_skiplist_t g_skiplist;
+
+// one pool per engine: created right before the engine, destroyed right after it
+static mempool_t pools[KVS_ENGINE_END];
 
 #define KVS_HASH_SLOTS 1024
 
@@ -21,7 +26,7 @@ static int   array_mod(char *k, char *v) { return kvs_array_mod(&g_array, k, v);
 static int   array_exist(char *k) { return kvs_array_exist(&g_array, k); }
 static int   array_traversal(kvs_traversal_cb cb, void *ctx) { return kvs_array_traversal(&g_array, cb, ctx); }
 static int   array_create(mempool_t *m) {
-    // one slot per two pool blocks (each key/value pair takes at least two)
+    // one slot per two blocks of the array's own pool (each key/value pair takes at least two)
     return kvs_array_create(m, &g_array, (int)(m->block_count / 2));
 }
 static void array_destroy(void) { kvs_array_destory(&g_array); }
@@ -84,15 +89,32 @@ static const struct kvs_engine_ops *engine_of(int eng) {
     return (eng >= KVS_ENGINE_START && eng < KVS_ENGINE_END) ? &engines[eng] : NULL;
 }
 
-int kvs_engine_init(mempool_t *m) {
-    if (m == NULL)
+// engine first (it frees its strings into the pool), then its pool
+static void engine_teardown(int eng) {
+    engines[eng].destroy();
+    memp_destroy(&pools[eng]);
+}
+
+int kvs_engine_init(const struct kvs_config *cfg) {
+    if (cfg == NULL)
         return -1;
 
     for (int i = KVS_ENGINE_START; i < KVS_ENGINE_END; i++) {
-        if (engines[i].create(m) != 0) {
+        const struct kvs_pool_config *pc = &cfg->pool[i];
+
+        int ret = memp_create(&pools[i], pc->mempool_size, pc->mempool_block_size);
+        if (ret != 0) {
+            fprintf(stderr, "cannot create the %s memory pool (%zu bytes, %zu-byte blocks): %d\n",
+                    engines[i].name, pc->mempool_size, pc->mempool_block_size, ret);
+        } else if (engines[i].create(&pools[i]) != 0) {
             fprintf(stderr, "cannot create engine %s\n", engines[i].name);
+            memp_destroy(&pools[i]);
+            ret = -1;
+        }
+
+        if (ret != 0) {
             while (--i >= KVS_ENGINE_START)
-                engines[i].destroy();
+                engine_teardown(i);
             return -1;
         }
     }
@@ -101,7 +123,7 @@ int kvs_engine_init(mempool_t *m) {
 
 void kvs_engine_destroy(void) {
     for (int i = KVS_ENGINE_START; i < KVS_ENGINE_END; i++)
-        engines[i].destroy();
+        engine_teardown(i);
 }
 
 int kvs_engine_set(int eng, char *key, char *value) {

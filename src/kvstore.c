@@ -3,8 +3,6 @@
 #include "persistence/persist.h"
 #include "replication/repl.h"
 
-static mempool_t g_pool;
-
 int g_cur_fd            = -1; // see kvstore.h
 int g_cur_from_master   = 0;
 int g_is_replica        = 0;
@@ -321,25 +319,18 @@ int kvs_protocol(char *msg, int length, char *response, int *consumed) {
 }
 
 int init_kvengine(void) {
-    // pool sizes come from the config file (see config/config.h)
-    int mem_ret = memp_create(&g_pool, g_cfg.mempool_size, g_cfg.mempool_block_size);
-    if (mem_ret != 0) {
-        printf("cannot create memory pool (%zu bytes, %zu-byte blocks): %d\n",
-               g_cfg.mempool_size, g_cfg.mempool_block_size, mem_ret);
-        return -1;
-    }
+    // each engine creates its own memory pool, sized by the config file (see config/config.h)
     printf("Init KV engines:");
     for (int i = KVS_ENGINE_START; i < KVS_ENGINE_END; i++) {
         printf(" %s", kvs_engine_name(i));
     }
     printf("\n");
-    return kvs_engine_init(&g_pool);
+    return kvs_engine_init(&g_cfg);
 }
 
 static void kvs_shutdown(void) {
     kvs_aof_close();
-    kvs_engine_destroy();
-    memp_destroy(&g_pool);
+    kvs_engine_destroy(); // also destroys the engines' pools
 }
 
 // master:  load dump.kvs + append.aof, then open the AOF
@@ -375,7 +366,10 @@ int main(int argc, char *argv[]) {
         printf("refuse to start: bad config\n");
         return -1;
     }
-    printf("config: mempool-size %zu, mempool-block-size %zu\n", g_cfg.mempool_size, g_cfg.mempool_block_size);
+    for (int i = KVS_ENGINE_START; i < KVS_ENGINE_END; i++) {
+        printf("config: %-8s mempool-size %zu, mempool-block-size %zu\n", kvs_engine_name(i),
+               g_cfg.pool[i].mempool_size, g_cfg.pool[i].mempool_block_size);
+    }
 
     int port     = atoi(argv[1]);
     g_is_replica = is_replica;
