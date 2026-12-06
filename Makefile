@@ -15,7 +15,7 @@ ENGINE_SRC = src/kv_engine/engine.c src/kv_engine/kvs_array.c src/kv_engine/kvs_
 ENGINE_HDR = src/kv_engine/engine.h src/kv_engine/kvs_types.h src/kv_engine/kvs_array.h \
              src/kv_engine/kvs_hash.h src/kv_engine/kvs_rbtree.h src/kv_engine/kvs_skiplist.h
 
-all: out/kvstore out/test_kv_store out/test_replication
+all: out/kvstore out/test_kv_store out/test_replication out/test_kvstore_400k_write
 
 out/kvstore: $(SERVER_SRC) $(ENGINE_SRC) $(SERVER_HDR) $(ENGINE_HDR)
 	@mkdir -p out
@@ -24,6 +24,10 @@ out/kvstore: $(SERVER_SRC) $(ENGINE_SRC) $(SERVER_HDR) $(ENGINE_HDR)
 out/test_kv_store: tests/test_kv_store.c tests/net_util.c tests/net_util.h src/time_util.h src/time_util.c
 	@mkdir -p out
 	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@
+
+out/test_kvstore_400k_write: tests/test_kvstore_400k_write.c tests/net_util.c tests/net_util.h
+	@mkdir -p out
+	$(CC) $(CFLAGS) -O2 $(filter %.c,$^) -o $@
 
 out/test_replication: tests/test_replication.c tests/net_util.c tests/net_util.h
 	@mkdir -p out
