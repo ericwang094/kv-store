@@ -5,7 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "kvstore.h"
+#include "net/net.h"
 
 #define EVENT_ACCEPT 0
 #define EVENT_READ 1
@@ -309,7 +309,7 @@ int net_repl_broadcast(const char *data, int len) {
     for (int i = 0; i < MAX_CONN; i++) {
         if (conn_list[i].repl != NULL) {
             if (!warned) {
-                printf("proactor: incremental replication is not supported, use NET_SRC=src/reactor.c\n");
+                printf("proactor: incremental replication is not supported, use NET_SRC=src/net/reactor.c\n");
                 warned = 1;
             }
             return -1;

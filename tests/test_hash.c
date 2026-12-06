@@ -2,23 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "kvstore.h"
-
-/*
- * kvs_malloc / kvs_free live in kvstore.c, which also has main() and needs
- * io_uring, so it can't be linked into a unit test. These copies follow the
- * same logic: use the pool first, fall back to malloc.
- */
-void *kvs_malloc(mempool_t *m, size_t size) {
-    void *ptr = memp_alloc(m, size);
-    return ptr ? ptr : malloc(size);
-}
-
-void kvs_free(mempool_t *m, void *ptr) {
-    if (memp_free(m, ptr) == -2) { // not from the pool
-        free(ptr);
-    }
-}
+#include "kv_engine/kvs_hash.h"
 
 static mempool_t pool;
 static kvs_hash_t h;

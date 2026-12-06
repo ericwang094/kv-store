@@ -11,7 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include "kvstore.h"
+#include "net/net.h"
 #include "replication/repl.h"
 
 #define MAX_CONN    1024
@@ -412,6 +412,7 @@ static void on_readable(struct conn_info *conn) {
     conn->rlen += n;
 
     if (conn->is_master_link) {
+        // replica run this
         run_master_stream(conn);
         return;
     }

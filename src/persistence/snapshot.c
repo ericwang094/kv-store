@@ -11,14 +11,15 @@
 #include <limits.h>
 
 #include "persistence/persist.h"
-#include "kvstore.h"
+#include "kv_engine/engine.h"
 
 #define KVS_SNAPSHOT_COUNT_OFFSET 5 // magic(4) + version(1)
 
 typedef struct snapshot_ctx_s {
     FILE *fp;
     uint32_t crc;
-    uint32_t count;
+    uint32_t count;   // records written so far, all engines
+    uint8_t engine;   // engine being traversed: written in front of each record
 } snapshot_ctx_t;
 
 
@@ -36,7 +37,8 @@ static int snapshot_write_cb(const char *key, const char *value, void *ctx) {
     uint32_t k_len = strlen(key);
     uint32_t v_len = strlen(value);
 
-    if (write_bytes(ss_ctx, &k_len, sizeof(k_len)) < 0 ||
+    if (write_bytes(ss_ctx, &ss_ctx->engine, sizeof(ss_ctx->engine)) < 0 ||
+        write_bytes(ss_ctx, &k_len, sizeof(k_len)) < 0 ||
         write_bytes(ss_ctx, key, k_len) < 0 ||
         write_bytes(ss_ctx, &v_len, sizeof(v_len)) < 0 ||
         write_bytes(ss_ctx, value, v_len) < 0) {
@@ -134,11 +136,16 @@ int kvs_snapshot_save(const char *path) {
     snapshot_ctx_t ctx = {
         .fp = fp,
         .crc = 0,
-        .count = 0
+        .count = 0,
+        .engine = 0,
     };
 
-    if(kvs_engine_traversal(snapshot_write_cb, &ctx) != 0) {
-        return snapshot_save_fail(fp, tmp);
+    // every engine goes into the same file, so one rename makes all of them visible at once
+    for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
+        ctx.engine = (uint8_t)eng;
+        if (kvs_engine_traversal(eng, snapshot_write_cb, &ctx) != 0) {
+            return snapshot_save_fail(fp, tmp);
+        }
     }
 
     if (fwrite(&ctx.crc, sizeof(ctx.crc), 1, fp) != 1) {
@@ -212,6 +219,15 @@ int kvs_snapshot_load(const char *path) {
     // read data entry by entry and put it into kvs engine
     uint32_t crc = 0;
     for (uint32_t i = 0; i < count; i++) {
+        uint8_t engine;
+        if (read_exact(fp, &engine, sizeof(engine)) < 0) {
+            return snapshot_load_fail(fp, "truncated record");
+        }
+        if (engine >= KVS_ENGINE_END) {
+            return snapshot_load_fail(fp, "bad engine");
+        }
+        crc = crc32_update(crc, &engine, sizeof(engine));
+
         char *key = read_string(fp, &crc);
         if (key == NULL) {
             return snapshot_load_fail(fp, "bad key");
@@ -223,7 +239,7 @@ int kvs_snapshot_load(const char *path) {
             return snapshot_load_fail(fp, "bad value");
         }
 
-        int ret = kvs_engine_set(key, value);
+        int ret = kvs_engine_set(engine, key, value);
         free(key);
         free(value);
 

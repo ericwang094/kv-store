@@ -18,10 +18,13 @@
  * stream and syncstream use keys tagged with the process id, so they can be rerun
  * against the same master.
  *
+ * Every command picks its engine from the key number: key i goes to engine
+ * prefixes[i % 4] (ASET / HSET / RBSET / SSET ...), so all four engines replicate.
+ *
  * Typical run (see .ai/replication-phase1.md):
- *   master:  kvstore_hash 9096                      -> fill 127.0.0.1 9096
+ *   master:  kvstore 9096                           -> fill 127.0.0.1 9096
  *                                                   -> sync 127.0.0.1 9096
- *   replica: kvstore_hash 9097 --replicaof 127.0.0.1 9096
+ *   replica: kvstore 9097 --replicaof 127.0.0.1 9096
  *                                                   -> check 127.0.0.1 9097
  *
  * Commands go in batches of BATCH and each batch's replies are read before the next
@@ -48,6 +51,15 @@
 #define MOD_DELTA           500000 // modified value of key i: make_value(i + MOD_DELTA)
 #define WAIT_TRIES          50   // stream: poll the replica every 100 ms, 5 s in total
 
+// command prefix of each engine: A array, H hash, RB rbtree, S skiplist
+static const char *prefixes[] = {"A", "H", "RB", "S"};
+#define NUM_ENGINES ((int)(sizeof(prefixes) / sizeof(prefixes[0])))
+
+// engine of key i: the keys are spread over all four engines
+static const char *prefix_of(int i) {
+    return prefixes[i % NUM_ENGINES];
+}
+
 static void make_key(char *buf, int i) {
     sprintf(buf, "rk%05d", i);
 }
@@ -67,7 +79,7 @@ static int cmd_fill(int connfd, int n) {
         for (int i = start; i < start + BATCH && i <= n; i++) {
             make_key(key, i);
             make_value(value, i);
-            blen += sprintf(batch + blen, "SET %s %s\r\n", key, value);
+            blen += sprintf(batch + blen, "%sSET %s %s\r\n", prefix_of(i), key, value);
             elen += sprintf(expect + elen, "OK\r\n");
         }
         // testcase exits on any non-OK reply (e.g. EXIST when the store is not empty)
@@ -89,7 +101,7 @@ static int cmd_check(int connfd, int n) {
         for (int i = start; i < start + BATCH && i <= n; i++) {
             make_key(key, i);
             make_value(value, i);
-            blen += sprintf(batch + blen, "GET %s\r\n", key);
+            blen += sprintf(batch + blen, "%sGET %s\r\n", prefix_of(i), key);
             elen += sprintf(expect + elen, "%s\r\n", value);
         }
 
@@ -198,7 +210,7 @@ static int cmd_sync(const char *ip, unsigned short port, long min_len) {
     if (probe < 0) {
         exit(1);
     }
-    testcase(probe, "EXIST __sync_probe__\r\n", "NO EXIST\r\n", "sync-master-alive");
+    testcase(probe, "HEXIST __sync_probe__\r\n", "NO EXIST\r\n", "sync-master-alive");
     close(probe);
 
     printf("sync -> FULLSYNC %ld bytes received, master still serving\n", len);
@@ -218,8 +230,9 @@ static void make_tagged_key(char *buf, const char *tag, int i) {
 }
 
 /*
- * send "<op> key [value]" for keys from..to (values make_value(i + value_delta)) in batches
- * of BATCH, expecting OK for every one. op is SET, MOD or DEL.
+ * send "<prefix><op> key [value]" for keys from..to (values make_value(i + value_delta)) in
+ * batches of BATCH, expecting OK for every one. op is SET, MOD or DEL; the prefix
+ * (engine) comes from the key number, see prefix_of.
  */
 static void write_range(int connfd, const char *op, const char *tag, int from, int to, int value_delta) {
     static char batch[MAX_MSG_LENGTH];
@@ -231,10 +244,10 @@ static void write_range(int connfd, const char *op, const char *tag, int from, i
         for (int i = start; i < start + BATCH && i <= to; i++) {
             make_tagged_key(key, tag, i);
             if (strcmp(op, "DEL") == 0) {
-                blen += sprintf(batch + blen, "DEL %s\r\n", key);
+                blen += sprintf(batch + blen, "%sDEL %s\r\n", prefix_of(i), key);
             } else {
                 make_value(value, i + value_delta);
-                blen += sprintf(batch + blen, "%s %s %s\r\n", op, key, value);
+                blen += sprintf(batch + blen, "%s%s %s %s\r\n", prefix_of(i), op, key, value);
             }
             elen += sprintf(expect + elen, "OK\r\n");
         }
@@ -285,7 +298,7 @@ static int stream_replica_matches(int connfd, const char *tag, int n, int report
         for (int i = start; i < start + BATCH && i <= n; i++) {
             make_tagged_key(key, tag, i);
             stream_expected(value, i, n);
-            blen += sprintf(batch + blen, "GET %s\r\n", key);
+            blen += sprintf(batch + blen, "%sGET %s\r\n", prefix_of(i), key);
             elen += sprintf(expect + elen, "%s\r\n", value);
             lines++;
         }
@@ -338,16 +351,25 @@ static int cmd_readonly(const char *ip, unsigned short port) {
     if (connfd < 0) {
         exit(1);
     }
-    testcase(connfd, "SET __ro__ v\r\n", "ERROR READONLY\r\n", "readonly SET");
-    testcase(connfd, "MOD __ro__ v\r\n", "ERROR READONLY\r\n", "readonly MOD");
-    testcase(connfd, "DEL __ro__\r\n", "ERROR READONLY\r\n", "readonly DEL");
+    char cmd[64];
+    for (int e = 0; e < NUM_ENGINES; e++) {
+        const char *p = prefixes[e];
+        snprintf(cmd, sizeof(cmd), "%sSET __ro__ v\r\n", p);
+        testcase(connfd, cmd, "ERROR READONLY\r\n", "readonly SET");
+        snprintf(cmd, sizeof(cmd), "%sMOD __ro__ v\r\n", p);
+        testcase(connfd, cmd, "ERROR READONLY\r\n", "readonly MOD");
+        snprintf(cmd, sizeof(cmd), "%sDEL __ro__\r\n", p);
+        testcase(connfd, cmd, "ERROR READONLY\r\n", "readonly DEL");
+        // reads still work, and the rejected SET did not happen
+        snprintf(cmd, sizeof(cmd), "%sGET __ro__\r\n", p);
+        testcase(connfd, cmd, "NO EXIST\r\n", "readonly GET");
+        snprintf(cmd, sizeof(cmd), "%sEXIST __ro__\r\n", p);
+        testcase(connfd, cmd, "NO EXIST\r\n", "readonly EXIST");
+    }
     testcase(connfd, "SAVE\r\n", "ERROR READONLY\r\n", "readonly SAVE");
     testcase(connfd, "SYNC\r\n", "ERROR\r\n", "readonly SYNC");
-    // reads still work, and the rejected SET did not happen
-    testcase(connfd, "GET __ro__\r\n", "NO EXIST\r\n", "readonly GET");
-    testcase(connfd, "EXIST __ro__\r\n", "NO EXIST\r\n", "readonly EXIST");
     // one pipeline mixing both: replies stay in order
-    testcase(connfd, "GET __ro__\r\nSET __ro__ v\r\nEXIST __ro__\r\n",
+    testcase(connfd, "HGET __ro__\r\nRBSET __ro__ v\r\nSEXIST __ro__\r\n",
              "NO EXIST\r\nERROR READONLY\r\nNO EXIST\r\n", "readonly pipeline");
     close(connfd);
     printf("readonly -> writes rejected, reads served\n");
@@ -409,7 +431,7 @@ static int cmd_syncstream(const char *ip, unsigned short port, int n) {
     for (int i = 1; i <= n; i++) {
         make_tagged_key(key, tag, i);
         make_value(value, i);
-        snprintf(want, sizeof(want), "SET %s %s", key, value);
+        snprintf(want, sizeof(want), "%sSET %s %s", prefix_of(i), key, value);
         if (read_line(repl, got, sizeof(got)) < 0) {
             printf("==> FAILED -> syncstream, stream ended after %d of %d commands\n", i - 1, n);
             exit(1);

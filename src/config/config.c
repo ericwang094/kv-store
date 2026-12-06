@@ -1,28 +1,37 @@
 #include <errno.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "config/config.h"
 
-struct kvs_config g_cfg = {
-    .mempool_size       = KVS_DEFAULT_MEMPOOL_SIZE,
-    .mempool_block_size = KVS_DEFAULT_MEMPOOL_BLOCK_SIZE,
-};
+struct kvs_config g_cfg; // filled by kvs_config_load
 
-// one entry per setting the file may contain; to add a setting, add a field and a row
+// one entry per setting the file may contain; to add a setting, add a field to
+// struct kvs_pool_config and a row here
 struct kvs_setting {
     const char *name;
-    size_t     *field;
+    size_t      offset; // of the field in struct kvs_pool_config
     size_t      min;
     size_t      max;
 };
 
-static struct kvs_setting settings[] = {
+static const struct kvs_setting settings[] = {
     // a block must hold the free-list next pointer
-    {"mempool-size",       &g_cfg.mempool_size,       sizeof(char *), (size_t)4 << 30},
-    {"mempool-block-size", &g_cfg.mempool_block_size, sizeof(char *), (size_t)1 << 20},
+    {"mempool-size",       offsetof(struct kvs_pool_config, mempool_size),       sizeof(char *), (size_t)4 << 30},
+    {"mempool-block-size", offsetof(struct kvs_pool_config, mempool_block_size), sizeof(char *), (size_t)1 << 20},
 };
+
+#define SETTING_COUNT (sizeof(settings) / sizeof(settings[0]))
+
+// values without an engine prefix, and which "<engine>.<setting>" lines override them
+static struct kvs_pool_config defaults;
+static int                    overridden[KVS_ENGINE_END][SETTING_COUNT];
+
+static size_t *field_of(struct kvs_pool_config *pc, const struct kvs_setting *s) {
+    return (size_t *)((char *)pc + s->offset);
+}
 
 // "10240", "10k", "1m", "1g" -> bytes. 0 if invalid
 static size_t parse_size(const char *s) {
@@ -51,16 +60,87 @@ static size_t parse_size(const char *s) {
 }
 
 static void set_defaults(void) {
-    g_cfg.mempool_size       = KVS_DEFAULT_MEMPOOL_SIZE;
-    g_cfg.mempool_block_size = KVS_DEFAULT_MEMPOOL_BLOCK_SIZE;
+    defaults.mempool_size       = KVS_DEFAULT_MEMPOOL_SIZE;
+    defaults.mempool_block_size = KVS_DEFAULT_MEMPOOL_BLOCK_SIZE;
+    memset(overridden, 0, sizeof(overridden));
+}
+
+// every engine takes the default for each setting its own lines did not set
+static void resolve(void) {
+    for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
+        for (size_t i = 0; i < SETTING_COUNT; i++) {
+            if (!overridden[eng][i]) {
+                *field_of(&g_cfg.pool[eng], &settings[i]) = *field_of(&defaults, &settings[i]);
+            }
+        }
+    }
 }
 
 // rules that involve more than one setting
 static int check(const char *path) {
-    if (g_cfg.mempool_block_size > g_cfg.mempool_size) {
-        fprintf(stderr, "config: %s: mempool-block-size (%zu) is bigger than mempool-size (%zu)\n",
-                path, g_cfg.mempool_block_size, g_cfg.mempool_size);
+    for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
+        const struct kvs_pool_config *pc = &g_cfg.pool[eng];
+        if (pc->mempool_block_size > pc->mempool_size) {
+            fprintf(stderr, "config: %s: %s mempool-block-size (%zu) is bigger than its mempool-size (%zu)\n",
+                    path, kvs_engine_name(eng), pc->mempool_block_size, pc->mempool_size);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+// "hash" -> KVS_ENGINE_HASH; -1 if no engine has that name
+static int engine_by_name(const char *name) {
+    for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
+        if (strcmp(name, kvs_engine_name(eng)) == 0) {
+            return eng;
+        }
+    }
+    return -1;
+}
+
+// apply one "name value" line. 0 ok, -1 on error (message printed)
+static int apply_line(const char *path, int lineno, char *name, const char *value) {
+    // "<engine>.<setting>" or a plain "<setting>" (engine -1: the default for all)
+    int   eng     = -1;
+    char *setting = name;
+    char *dot     = strchr(name, '.');
+    if (dot != NULL) {
+        *dot    = '\0';
+        setting = dot + 1;
+        eng     = engine_by_name(name);
+        if (eng < 0) {
+            fprintf(stderr, "config: %s:%d: unknown engine '%s' (want array, hash, rbtree or skiplist)\n",
+                    path, lineno, name);
+            return -1;
+        }
+    }
+
+    size_t idx = SETTING_COUNT;
+    for (size_t i = 0; i < SETTING_COUNT; i++) {
+        if (strcmp(setting, settings[i].name) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == SETTING_COUNT) {
+        fprintf(stderr, "config: %s:%d: unknown setting '%s'\n", path, lineno, setting);
         return -1;
+    }
+    const struct kvs_setting *s = &settings[idx];
+
+    size_t size = parse_size(value);
+    if (size < s->min || size > s->max) {
+        fprintf(stderr, "config: %s:%d: bad %s '%s' (want %zu..%zu bytes, k/m/g suffix allowed)\n",
+                path, lineno, s->name, value, s->min, s->max);
+        return -1;
+    }
+
+    if (eng < 0) {
+        *field_of(&defaults, s) = size;
+    } else {
+        *field_of(&g_cfg.pool[eng], s) = size;
+        overridden[eng][idx]           = 1;
     }
     return 0;
 }
@@ -71,7 +151,8 @@ int kvs_config_load(const char *path, int must_exist) {
     FILE *fp = fopen(path, "r");
     if (fp == NULL) {
         if (errno == ENOENT && !must_exist) {
-            return 0; // no config file: defaults
+            resolve(); // no config file: defaults
+            return 0;
         }
         fprintf(stderr, "config: cannot open %s: %s\n", path, strerror(errno));
         return -1;
@@ -93,32 +174,15 @@ int kvs_config_load(const char *path, int must_exist) {
             ret = -1;
             break;
         }
-
-        struct kvs_setting *s = NULL;
-        for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); i++) {
-            if (strcmp(name, settings[i].name) == 0) {
-                s = &settings[i];
-                break;
-            }
-        }
-        if (s == NULL) {
-            fprintf(stderr, "config: %s:%d: unknown setting '%s'\n", path, lineno, name);
+        if (apply_line(path, lineno, name, value) != 0) {
             ret = -1;
             break;
         }
-
-        size_t size = parse_size(value);
-        if (size < s->min || size > s->max) {
-            fprintf(stderr, "config: %s:%d: bad %s '%s' (want %zu..%zu bytes, k/m/g suffix allowed)\n",
-                    path, lineno, name, value, s->min, s->max);
-            ret = -1;
-            break;
-        }
-        *s->field = size;
     }
     fclose(fp);
 
     if (ret == 0) {
+        resolve();
         ret = check(path);
     }
     return ret;

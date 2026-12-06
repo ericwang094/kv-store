@@ -1,4 +1,8 @@
-#include "kvstore.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kv_engine/kvs_rbtree.h"
 
 /*
  * Red-black tree (CLRS style, with a shared nil sentinel).
