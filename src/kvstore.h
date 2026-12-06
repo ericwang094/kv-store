@@ -192,36 +192,6 @@ int   kvs_hash_exist(kvs_hash_t *hash, char *key);
 int   kvs_hash_count(kvs_hash_t *hash);
 int   kvs_hash_traversal(kvs_hash_t *hash, kvs_traversal_cb cb, void *ctx);
 
-// engine interface (kv_engine/engine.c): all four engines live in one process, each with
-// its own key space. eng picks one; clients pick it with the command prefix (A / H / RB / S).
-enum {
-    KVS_ENGINE_START = 0,
-
-    KVS_ENGINE_ARRAY = KVS_ENGINE_START,
-    KVS_ENGINE_HASH,
-    KVS_ENGINE_RBTREE,
-    KVS_ENGINE_SKIPLIST,
-
-    KVS_ENGINE_END,
-};
-
-struct kvs_config; // config/config.h
-
-// create all four engines, each with its own memory pool sized by cfg->pool[eng].
-// 0 ok, -1 on error (nothing left created)
-int   kvs_engine_init(const struct kvs_config *cfg);
-void  kvs_engine_destroy(void); // every engine, then its pool
-// same return values as the engines: < 0 error (also for a bad eng), 0 ok,
-// > 0 already exists (set) / not exist (del, mod, exist)
-int   kvs_engine_set(int eng, char *key, char *value);
-char *kvs_engine_get(int eng, char *key); // NULL if not stored or bad eng
-int   kvs_engine_del(int eng, char *key);
-int   kvs_engine_mod(int eng, char *key, char *value);
-int   kvs_engine_exist(int eng, char *key);
-int   kvs_engine_traversal(int eng, kvs_traversal_cb cb, void *ctx);
-const char *kvs_engine_name(int eng); // "array" / "hash" / "rbtree" / "skiplist", NULL if bad eng
-
-
 // general
 
 void *kvs_malloc(mempool_t *m, size_t size);

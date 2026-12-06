@@ -17,7 +17,7 @@ int read_exact(FILE *fp, void *buf, size_t n);
 * [magic "KVS1"][version u8][count u32]
 *  [engine u8][klen u32][key bytes][vlen u32][value bytes]   x count, all engines
 * [checksum u32]   crc of every record byte (engine .. value)
-* engine is KVS_ENGINE_xxx (kvstore.h). Version 1 files (no engine byte) are refused.
+* engine is KVS_ENGINE_xxx (kv_engine/engine.h). Version 1 files (no engine byte) are refused.
 */
 
 // 0 replayed, 1 file does not exist <0 error
@@ -39,7 +39,7 @@ int kvs_snapshot_save(const char *path);
  * [magic "KAOF" 4B][version u8]
  *   [op u8][engine u8][klen u32][key][vlen u32][value][crc u32]
  * crc covers op .. value of that one record. DEL has vlen = 0.
- * engine is KVS_ENGINE_xxx (kvstore.h). Version 1 files (no engine byte) are refused.
+ * engine is KVS_ENGINE_xxx (kv_engine/engine.h). Version 1 files (no engine byte) are refused.
  */
 
 #define KVS_AOF_PATH "append.aof"

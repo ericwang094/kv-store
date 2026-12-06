@@ -7,7 +7,7 @@ NET_SRC ?= src/reactor.c
 NET_LIBS = $(if $(findstring proactor,$(NET_SRC)),-luring,)
 
 SERVER_SRC = src/kvstore.c src/mem_pool/mem_pool.c $(NET_SRC) src/persistence/snapshot.c src/persistence/aof.c src/persistence/persist_util.c src/replication/replication.c src/config/config.c
-SERVER_HDR = src/kvstore.h src/mem_pool/mem_pool.h src/persistence/persist.h src/replication/repl.h src/config/config.h
+SERVER_HDR = src/kvstore.h src/kv_engine/engine.h src/mem_pool/mem_pool.h src/persistence/persist.h src/replication/repl.h src/config/config.h
 
 # all four engines in one server; the command prefix picks one (A / H / RB / S)
 ENGINE_SRC = src/kv_engine/engine.c src/kvs_array.c src/kvs_hash.c src/kvs_rb_tree.c src/kvs_skip_table.c
@@ -45,7 +45,7 @@ out/test_array: tests/test_array.c src/kvs_array.c src/kvstore.h src/mem_pool/me
 	$(CC) $(CFLAGS) -fsanitize=address $(filter %.c,$^) -o $@
 
 out/test_persist: tests/test_persist.c src/persistence/snapshot.c src/persistence/aof.c $(ENGINE_SRC) \
-                  src/kvstore.h src/persistence/persist.h src/mem_pool/mem_pool.h src/mem_pool/mem_pool.c src/persistence/persist_util.c
+                  src/kvstore.h src/kv_engine/engine.h src/config/config.h src/persistence/persist.h src/mem_pool/mem_pool.h src/mem_pool/mem_pool.c src/persistence/persist_util.c
 	@mkdir -p out
 	$(CC) $(CFLAGS) -fsanitize=address $(filter %.c,$^) -o $@
 

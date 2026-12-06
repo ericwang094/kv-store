@@ -3,7 +3,7 @@
 
 #include <stddef.h>
 
-#include "kvstore.h" // KVS_ENGINE_END
+#include "kv_engine/engine.h" // KVS_ENGINE_END
 
 /*
  * Server configuration, read once at startup from a small text file:

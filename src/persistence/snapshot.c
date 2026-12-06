@@ -11,7 +11,7 @@
 #include <limits.h>
 
 #include "persistence/persist.h"
-#include "kvstore.h"
+#include "kv_engine/engine.h"
 
 #define KVS_SNAPSHOT_COUNT_OFFSET 5 // magic(4) + version(1)
 

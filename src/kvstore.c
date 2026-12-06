@@ -1,4 +1,5 @@
 #include "kvstore.h"
+#include "kv_engine/engine.h"
 #include "config/config.h"
 #include "persistence/persist.h"
 #include "replication/repl.h"
