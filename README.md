@@ -21,7 +21,7 @@ make test                         # 单元测试：内存池、哈希表、数�
 ./out/kvstore 9001 --replicaof 127.0.0.1 9000       # 从节点
 ```
 
-启动时读取当前目录下的 `kvstore.conf`（可用 `--config` 指定其他文件）。每个引擎有自己的内存池，可配置池的总大小 `mempool-size` 和块大小 `mempool-block-size`：不带前缀的设置作用于所有引擎，`hash.mempool-size 64m` 这样带引擎名的设置只覆盖该引擎。
+启动时读取当前目录下的 `kvstore.conf`（可用 `--config` 指定其他文件）。`persistence` 选择持久化方式：`snapshot`（默认）或 `aof`。每个引擎有自己的内存池，可配置池的总大小 `mempool-size` 和块大小 `mempool-block-size`：不带前缀的设置作用于所有引擎，`hash.mempool-size 64m` 这样带引擎名的设置只覆盖该引擎。
 
 客户端用任意 TCP 工具连接即可，每行一条命令。命令前缀决定使用哪个存储引擎，每个引擎的 key 互相独立：
 
@@ -32,7 +32,7 @@ make test                         # 单元测试：内存池、哈希表、数�
 | 红黑树 | `RBSET` `RBGET` `RBDEL` `RBMOD` `RBEXIST` |
 | 跳表 | `SSET` `SGET` `SDEL` `SMOD` `SEXIST` |
 
-`SAVE`（保存快照）作用于全部引擎。
+`SAVE`（保存快照）作用于全部引擎，只在 `persistence snapshot` 模式下可用。
 
 ```
 $ nc 127.0.0.1 9000
@@ -50,7 +50,7 @@ king
 
 - **存储引擎**：数组、红黑树、哈希表、跳表四种实现，同时运行在一个服务里，通过统一的 ops 表分发，用命令前缀（`A` / `H` / `RB` / `S`）选择。
 - **内存池**：定长内存池，每个引擎一个独立的池，key、value 和引擎节点都从所属引擎的池里分配，超过块大小的分配回退到 `malloc`。
-- **持久化**：全量持久化（`SAVE` 生成快照 `dump.kvs`）和增量持久化（每条写命令追加到 `append.aof`），启动时先加载快照再重放 AOF。两个文件都记录每条数据所属的引擎。
+- **持久化**：两种互相独立的方式，在配置文件里用 `persistence` 二选一。`snapshot`：`SAVE` 把全部数据写成快照 `dump.kvs`，启动时加载它；`aof`：每条写命令追加并 fsync 到 `append.aof`，启动时重放它，此模式下没有 `SAVE`。两种文件都记录每条数据所属的引擎。
 - **多指令**：一次发送多条命令（pipeline），服务器逐条执行并按顺序返回结果。
 - **主从同步**：从节点启动后先全量同步主节点快照，之后实时接收主节点的写命令；从节点只读。
 - **大 key / 大 value**（WIP）：在 [`blob-value`](http://gitlab.0voice.com/yongqiwang/kv-store/-/tree/blob-value) 分支上开发中。

@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h> // close
 
 #include "net/net.h"
 #include "kv_engine/engine.h"
@@ -159,6 +160,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response, int cap) {
     char *value  = tokens[2];
 
     switch (cmd->op) {
+        // SET / DEL / MOD: kvs_aof_append writes only in aof mode (in snapshot mode the AOF is
+        // never opened, and appending to an unopened AOF does nothing)
         case KVS_OP_SET:
             ret = kvs_engine_set(eng, key, value);
 
@@ -221,12 +224,12 @@ int kvs_filter_protocol(char **tokens, int count, char *response, int cap) {
             }
             break;
         case KVS_OP_SAVE:
-            ret = kvs_snapshot_save(KVS_SNAPSHOT_PATH);
-            // order matters: the log is cleared only after the snapshot is safely on disk.
-            // a crash in between just replays the full log on top of the snapshot, which is correct
-            if (ret == 0 && kvs_aof_reset() != 0) {
-                fprintf(stderr, "warning: snapshot saved but aof reset failed, log kept\n");
+            // only snapshot mode has SAVE; in aof mode every write is already on disk
+            if (g_cfg.persistence != KVS_PERSIST_SNAPSHOT) {
+                length = kvs_reply(response, cap, "ERROR\r\n", NULL);
+                break;
             }
+            ret = kvs_snapshot_save(KVS_SNAPSHOT_PATH);
             if (ret == 0) {
                 length = kvs_reply(response, cap, "OK\r\n", NULL);
             } else {
@@ -323,9 +326,11 @@ static void kvs_shutdown(void) {
     kvs_engine_destroy(); // also destroys the engines' pools
 }
 
-// master:  load dump.kvs + append.aof, then open the AOF
-// replica: skip the local files (the master's snapshot replaces them anyway),
-//          open the AOF (needed by kvs_aof_reset now and kvs_aof_append later), then full sync
+// persistence (config "persistence"), each mode touches only its own file:
+//   snapshot: master loads dump.kvs; only SAVE writes it
+//   aof:      master replays append.aof, then opens it so every write is appended
+// replica: skips the local files (the master's snapshot replaces them anyway) and never opens
+//          the AOF; after the full sync, snapshot mode saves the synced data to dump.kvs
 int main(int argc, char *argv[]) {
     int         is_replica  = 0;
     const char *master_host = NULL;
@@ -356,6 +361,7 @@ int main(int argc, char *argv[]) {
         printf("refuse to start: bad config\n");
         return -1;
     }
+    printf("config: persistence %s\n", kvs_persist_name(g_cfg.persistence));
     for (int i = KVS_ENGINE_START; i < KVS_ENGINE_END; i++) {
         printf("config: %-8s mempool-size %zu, mempool-block-size %zu\n", kvs_engine_name(i),
                g_cfg.pool[i].mempool_size, g_cfg.pool[i].mempool_block_size);
@@ -368,18 +374,32 @@ int main(int argc, char *argv[]) {
         return -1;
     }
 
-    if (!is_replica) {
+    int master_fd = -1;
+    if (is_replica) {
+        master_fd = kvs_repl_replicaof(master_host, master_port);
+        if (master_fd < 0) {
+            printf("refuse to start: full sync from %s:%d failed\n", master_host, master_port);
+            kvs_shutdown();
+            return -1;
+        }
+        // like SAVE: dump.kvs now holds the master's data
+        if (g_cfg.persistence == KVS_PERSIST_SNAPSHOT && kvs_snapshot_save(KVS_SNAPSHOT_PATH) != 0) {
+            printf("refuse to start: cannot save the synced data to %s\n", KVS_SNAPSHOT_PATH);
+            close(master_fd);
+            kvs_shutdown();
+            return -1;
+        }
+    } else if (g_cfg.persistence == KVS_PERSIST_SNAPSHOT) {
         ret = kvs_snapshot_load(KVS_SNAPSHOT_PATH);
         if (ret < 0) {
             printf("refuse to start: %s is corrupt or unreadable\n", KVS_SNAPSHOT_PATH);
             kvs_shutdown();
             return -1;
         }
-
         if (ret == 1) {
             printf("No snapshot found, start with empty store.\n");
         }
-
+    } else {
         // replay must happen before kvs_aof_open, and goes straight to the engine,
         // so replayed operations are not appended to the log again
         ret = kvs_aof_load(KVS_AOF_PATH);
@@ -388,19 +408,8 @@ int main(int argc, char *argv[]) {
             kvs_shutdown();
             return -1;
         }
-    }
-
-    if (kvs_aof_open(KVS_AOF_PATH) != 0) {
-        printf("refuse to start: cannot open %s\n", KVS_AOF_PATH);
-        kvs_shutdown();
-        return -1;
-    }
-
-    int master_fd = -1;
-    if (is_replica) {
-        master_fd = kvs_repl_replicaof(master_host, master_port);
-        if (master_fd < 0) {
-            printf("refuse to start: full sync from %s:%d failed\n", master_host, master_port);
+        if (kvs_aof_open(KVS_AOF_PATH) != 0) {
+            printf("refuse to start: cannot open %s\n", KVS_AOF_PATH);
             kvs_shutdown();
             return -1;
         }

@@ -231,15 +231,9 @@ int kvs_repl_replicaof(const char *host, int port) {
     }
 
     // the engine is empty (the replica does not load its local files), so no clear is needed.
-    // loading goes straight to the engine, so nothing is appended to the AOF
+    // saving it locally is up to the caller (it depends on the persistence mode)
     if (kvs_snapshot_load(KVS_REPL_SNAPSHOT_PATH) != 0) {
         fprintf(stderr, "replicaof: snapshot from master is corrupt\n");
-        goto fail;
-    }
-
-    // same as SAVE: local files now hold the master's data, so a restart recovers it
-    if (kvs_snapshot_save(KVS_SNAPSHOT_PATH) != 0 || kvs_aof_reset() != 0) {
-        fprintf(stderr, "replicaof: cannot save the synced data locally\n");
         goto fail;
     }
 

@@ -66,8 +66,8 @@ int kvs_aof_open(const char *path);
 int kvs_aof_append(uint8_t engine, uint8_t op, const char *key, const char *value);
 void kvs_aof_close(void);
 
-// drop all records, keep the header. Call ONLY after a snapshot save succeeded.
-// 0 ok, < 0 error (data is still safe: snapshot + full log replay is correct)
+// drop all records, keep the header. 0 ok, < 0 error.
+// The server no longer calls it (snapshot and aof are separate modes); kept for tests.
 int kvs_aof_reset(void);
 int kvs_aof_load(const char *path);
 
