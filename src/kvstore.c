@@ -1,32 +1,21 @@
-#include "kvstore.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "net/net.h"
 #include "kv_engine/engine.h"
 #include "config/config.h"
 #include "persistence/persist.h"
 #include "replication/repl.h"
 
-int g_cur_fd            = -1; // see kvstore.h
+#define KVS_MAX_TOKENS 128
+// a pipeline batch needs room for one more reply before running the next line; every reply
+// is one line, only GET's carries a value
+#define KVS_RESP_RESERVE 64
+
+int g_cur_fd            = -1; // see net/net.h
 int g_cur_from_master   = 0;
-int g_is_replica        = 0;
-
-void *kvs_malloc(mempool_t *m, size_t size) {
-    if (size > m->block_size) {
-        return malloc(size); // bigger than a pool block: normal, no warning
-    }
-    void *ptr = memp_alloc(m, size);
-    if (ptr == NULL) {
-        printf("Failed to allocate a memory from memp.\n");
-        ptr = malloc(size);
-    }
-    return ptr;
-}
-
-void kvs_free(mempool_t *m, void *ptr) {
-    int ret = memp_free(m, ptr); 
-    if (ret == -2) {
-        // ret == -2 mean this ptr is not from the mempool, we need to clean it anyway
-        free(ptr);
-    }
-}
+static int g_is_replica = 0;  // 1 when this process runs as a replica (--replicaof)
 
 enum {
     KVS_OP_START = 0,
@@ -261,7 +250,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, int cap) {
 
 // pipeline: run every complete line in msg, one reply line per command, in order.
 // A line without '\n' is a partial command (TCP may split it across recvs): it is left
-// unconsumed and runs once the rest arrives. See msg_handler in kvstore.h.
+// unconsumed and runs once the rest arrives. See msg_handler in net/net.h.
 int kvs_protocol(char *msg, int length, char *response, int *consumed) {
 
     if (msg == NULL || length < 0 || response == NULL || consumed == NULL) {

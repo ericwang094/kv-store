@@ -8,7 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "kvstore.h"
+#include "net/net.h"
 #include "persistence/persist.h"
 #include "replication/repl.h"
 

@@ -17,4 +17,9 @@ void memp_destroy(mempool_t *m);
 int *memp_alloc(mempool_t *m, size_t size);
 int memp_free(mempool_t *m, void *ptr);
 
+// what the data structures call: the pool first; a request bigger than a block, or a full
+// pool, falls back to malloc. kvs_free gives either kind back to where it came from.
+void *kvs_malloc(mempool_t *m, size_t size);
+void  kvs_free(mempool_t *m, void *ptr);
+
 #endif

@@ -2,12 +2,11 @@
 #define __KVS_ENGINE_H__
 
 /*
- * Storage engine interface, implemented in kv_engine/engine.c.
- *
- * The engines are built on the data structures declared in kvstore.h
- * (kvs_array / kvs_hash / kvs_rbtree / kvs_skiplist), hence the include.
+ * Storage engine interface, implemented in kv_engine/engine.c on top of the data
+ * structures kvs_array / kvs_hash / kvs_rbtree / kvs_skiplist (kv_engine/kvs_xxx.h).
+ * Callers only see engine ids, never the structures.
  */
-#include "kvstore.h" // kvs_traversal_cb
+#include "kv_engine/kvs_types.h" // kvs_traversal_cb
 
 // all four engines live in one process, each with its own key space and memory pool.
 // eng picks one; clients pick it with the command prefix (A / H / RB / S).

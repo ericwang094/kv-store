@@ -11,7 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include "kvstore.h"
+#include "net/net.h"
 #include "replication/repl.h"
 
 #define MAX_CONN    1024

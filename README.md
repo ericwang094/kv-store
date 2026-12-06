@@ -5,8 +5,8 @@
 ## 编译
 
 ```bash
-make all                          # 网络层默认用 epoll (src/reactor.c)
-make all NET_SRC=src/proactor.c   # 或者用 io_uring，需要 liburing
+make all                          # 网络层默认用 epoll (src/net/reactor.c)
+make all NET_SRC=src/net/proactor.c   # 或者用 io_uring，需要 liburing
 make test                         # 单元测试：内存池、哈希表、数组、持久化
 ```
 

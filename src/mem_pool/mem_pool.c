@@ -94,3 +94,22 @@ int memp_free(mempool_t *m, void *ptr) {
     return 0;
 }
 
+void *kvs_malloc(mempool_t *m, size_t size) {
+    if (size > m->block_size) {
+        return malloc(size); // bigger than a pool block: normal, no warning
+    }
+    void *ptr = memp_alloc(m, size);
+    if (ptr == NULL) {
+        printf("Failed to allocate a memory from memp.\n");
+        ptr = malloc(size);
+    }
+    return ptr;
+}
+
+void kvs_free(mempool_t *m, void *ptr) {
+    int ret = memp_free(m, ptr); 
+    if (ret == -2) {
+        // ret == -2 mean this ptr is not from the mempool, we need to clean it anyway
+        free(ptr);
+    }
+}

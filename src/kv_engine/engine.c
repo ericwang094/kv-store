@@ -1,4 +1,10 @@
+#include <stdio.h>
+
 #include "kv_engine/engine.h"
+#include "kv_engine/kvs_array.h"
+#include "kv_engine/kvs_hash.h"
+#include "kv_engine/kvs_rbtree.h"
+#include "kv_engine/kvs_skiplist.h"
 #include "config/config.h"
 
 /*

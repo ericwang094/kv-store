@@ -1,4 +1,8 @@
-#include "kvstore.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kv_engine/kvs_array.h"
 
 /*
  * Array engine: an unsorted table of key/value slots, every operation is a linear scan.

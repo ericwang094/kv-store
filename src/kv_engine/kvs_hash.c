@@ -1,4 +1,8 @@
-#include "kvstore.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kv_engine/kvs_hash.h"
 
 // djb2: h = h * 33 + c. Character position matters, so "ab" and "ba" differ.
 // unsigned char: bytes >= 0x80 (e.g. UTF-8) must not become negative on x86.
