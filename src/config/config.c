@@ -29,6 +29,15 @@ static const struct kvs_setting settings[] = {
 static struct kvs_pool_config defaults;
 static int                    overridden[KVS_ENGINE_END][SETTING_COUNT];
 
+static const char *persist_names[KVS_PERSIST_END] = {
+    [KVS_PERSIST_SNAPSHOT] = "snapshot",
+    [KVS_PERSIST_AOF]      = "aof",
+};
+
+const char *kvs_persist_name(int mode) {
+    return (mode >= KVS_PERSIST_START && mode < KVS_PERSIST_END) ? persist_names[mode] : NULL;
+}
+
 static size_t *field_of(struct kvs_pool_config *pc, const struct kvs_setting *s) {
     return (size_t *)((char *)pc + s->offset);
 }
@@ -62,6 +71,7 @@ static size_t parse_size(const char *s) {
 static void set_defaults(void) {
     defaults.mempool_size       = KVS_DEFAULT_MEMPOOL_SIZE;
     defaults.mempool_block_size = KVS_DEFAULT_MEMPOOL_BLOCK_SIZE;
+    g_cfg.persistence           = KVS_DEFAULT_PERSISTENCE;
     memset(overridden, 0, sizeof(overridden));
 }
 
@@ -99,8 +109,24 @@ static int engine_by_name(const char *name) {
     return -1;
 }
 
+// "persistence <mode>": one value for the whole server. 0 ok, -1 on error (message printed)
+static int apply_persistence(const char *path, int lineno, const char *value) {
+    for (int mode = KVS_PERSIST_START; mode < KVS_PERSIST_END; mode++) {
+        if (strcmp(value, persist_names[mode]) == 0) {
+            g_cfg.persistence = mode;
+            return 0;
+        }
+    }
+    fprintf(stderr, "config: %s:%d: bad persistence '%s' (want snapshot or aof)\n", path, lineno, value);
+    return -1;
+}
+
 // apply one "name value" line. 0 ok, -1 on error (message printed)
 static int apply_line(const char *path, int lineno, char *name, const char *value) {
+    if (strcmp(name, "persistence") == 0) {
+        return apply_persistence(path, lineno, value);
+    }
+
     // "<engine>.<setting>" or a plain "<setting>" (engine -1: the default for all)
     int   eng     = -1;
     char *setting = name;
@@ -108,7 +134,12 @@ static int apply_line(const char *path, int lineno, char *name, const char *valu
     if (dot != NULL) {
         *dot    = '\0';
         setting = dot + 1;
-        eng     = engine_by_name(name);
+        if (strcmp(setting, "persistence") == 0) {
+            fprintf(stderr, "config: %s:%d: persistence is not per-engine, write \"persistence %s\"\n",
+                    path, lineno, value);
+            return -1;
+        }
+        eng = engine_by_name(name);
         if (eng < 0) {
             fprintf(stderr, "config: %s:%d: unknown engine '%s' (want array, hash, rbtree or skiplist)\n",
                     path, lineno, name);
