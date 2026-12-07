@@ -19,7 +19,7 @@ static kvs_hash_t     g_hash;
 static kvs_rbtree_t   g_rbtree;
 static kvs_skiplist_t g_skiplist;
 
-// one pool per engine: created right before the engine, destroyed right after it
+// one pool per engine, all shaped by cfg->pool: created right before the engine, destroyed right after it
 static mempool_t pools[KVS_ENGINE_END];
 
 #define KVS_HASH_SLOTS 1024
@@ -106,7 +106,7 @@ int kvs_engine_init(const struct kvs_config *cfg) {
         return -1;
 
     for (int i = KVS_ENGINE_START; i < KVS_ENGINE_END; i++) {
-        const struct kvs_pool_config *pc = &cfg->pool[i];
+        const struct kvs_pool_config *pc = &cfg->pool; // same size for every engine
 
         int ret = memp_create(&pools[i], pc->mempool_size, pc->mempool_block_size);
         if (ret != 0) {

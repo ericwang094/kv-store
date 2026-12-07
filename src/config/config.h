@@ -1,29 +1,29 @@
 #ifndef __KVS_CONFIG_H__
 #define __KVS_CONFIG_H__
 
+#include <netinet/in.h> // INET_ADDRSTRLEN
 #include <stddef.h>
-
-#include "kv_engine/engine.h" // KVS_ENGINE_END
 
 /*
  * Server configuration, read once at startup from a small text file:
  *
  *   # comment
- *   mempool-size              10m    # every engine's pool
- *   mempool-block-size        128
- *   hash.mempool-size         64m    # only the hash engine's pool
- *   persistence               aof    # snapshot (default) or aof
+ *   host-ip                   0.0.0.0    # required: address to listen on (0.0.0.0 = every interface)
+ *   port                      9000       # required
+ *   role                      replica    # optional: master (if missing) or replica
+ *   master-ip                 127.0.0.1  # role replica only, required for it
+ *   master-port               9000       # role replica only, required for it
+ *   persistence               aof        # required: snapshot or aof
+ *   mempool-size              10m        # required: size of each engine's pool
+ *   mempool-block-size        128        # required
  *
- * One "name value" per line. Sizes are bytes, with an optional k / m / g suffix.
- * Each engine (array, hash, rbtree, skiplist) has its own memory pool. A setting without
- * a prefix is the default for every engine; "<engine>.<setting>" overrides it for one
- * engine, wherever it appears in the file. persistence is one value for the whole server.
+ * One "name value" per line; '#' starts a comment, also after a value.
+ * Sizes are bytes, with an optional k / m / g suffix.
+ * Each engine (array, hash, rbtree, skiplist) has its own memory pool; all four pools use
+ * the same mempool-size and mempool-block-size.
  */
 
-#define KVS_CONFIG_PATH                  "kvstore.conf" // read from the working directory if present
-
-#define KVS_DEFAULT_MEMPOOL_SIZE         (10u << 20) // 10 MB per engine
-#define KVS_DEFAULT_MEMPOOL_BLOCK_SIZE   128
+#define KVS_CONFIG_PATH                  "kvstore.conf" // the file used without --config, in the working directory
 
 // how data survives a restart; the two modes are independent, each ignores the other's file
 enum {
@@ -35,29 +35,54 @@ enum {
     KVS_PERSIST_END,
 };
 
-#define KVS_DEFAULT_PERSISTENCE          KVS_PERSIST_SNAPSHOT
+enum {
+    KVS_ROLE_START = 0,
 
+    KVS_ROLE_MASTER = KVS_ROLE_START, // serves reads and writes (also when role is not in the file)
+    KVS_ROLE_REPLICA,                 // full-syncs from master-ip:master-port, then follows it; read-only
+
+    KVS_ROLE_END,
+};
+
+struct kvs_server_config {
+    char           host_ip[INET_ADDRSTRLEN]; // IPv4 address to listen on
+    unsigned short port;                     // 0 = not set (the config check refuses that)
+};
+
+struct kvs_repl_config {
+    int            role;                       // KVS_ROLE_xxx
+    char           master_ip[INET_ADDRSTRLEN]; // role replica only; "" = not set
+    unsigned short master_port;                // role replica only; 0 = not set
+};
+
+// one engine's memory pool; every engine gets a pool of this shape
 struct kvs_pool_config {
     size_t mempool_size;       // total bytes of the memory pool
     size_t mempool_block_size; // bytes of one pool block; larger allocations fall back to malloc
 };
 
 struct kvs_config {
-    int                    persistence;          // KVS_PERSIST_xxx
-    struct kvs_pool_config pool[KVS_ENGINE_END]; // indexed by KVS_ENGINE_xxx
+    struct kvs_server_config server;
+    struct kvs_repl_config   repl;
+    int                      persistence; // KVS_PERSIST_xxx
+    struct kvs_pool_config   pool;        // used for each engine's own pool
 };
 
 extern struct kvs_config g_cfg;
 
 /**
- * Load path into g_cfg (defaults first, then whatever the file sets).
- * must_exist = 0: a missing file is fine, the defaults stay.
- * 0 ok, -1 on error (message printed): unreadable file, unknown name or engine, bad value,
- * or settings that do not fit together (e.g. block bigger than the pool).
+ * Load path into g_cfg. The file must exist and set every required setting (there are no
+ * defaults): host-ip, port, persistence, mempool-size, mempool-block-size. role is optional
+ * (missing = master); master-ip and master-port are for role replica only.
+ * 0 ok, -1 on error (message printed): unreadable file, unknown name, bad role / persistence,
+ * a missing required setting, or settings that do not fit together.
  */
-int kvs_config_load(const char *path, int must_exist);
+int kvs_config_load(const char *path);
 
 // "snapshot" / "aof", NULL if mode is not a KVS_PERSIST_xxx
 const char *kvs_persist_name(int mode);
+
+// "master" / "replica", NULL if role is not a KVS_ROLE_xxx
+const char *kvs_role_name(int role);
 
 #endif

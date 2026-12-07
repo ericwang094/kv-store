@@ -1,4 +1,6 @@
 #include <liburing.h>
+#include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,17 +110,28 @@ static void send_buf_free(struct send_buf *b) {
 
 // ---- io_uring requests ----
 
-int p_init_server(unsigned short port) {
+int p_init_server(const char *host_ip, unsigned short port) {
 
     int                sockfd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in serveraddr;
+
+    // the port is fixed by the config: let a restarted server bind it while connections of the
+    // previous run are still in TIME_WAIT (otherwise "Address already in use" for ~60 s)
+    int reuse = 1;
+    setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
     memset(&serveraddr, 0, sizeof(struct sockaddr_in));
-    serveraddr.sin_family      = AF_INET;
-    serveraddr.sin_addr.s_addr = htonl(INADDR_ANY);
-    serveraddr.sin_port        = htons(port);
+    serveraddr.sin_family = AF_INET;
+    serveraddr.sin_port   = htons(port);
+    if (inet_pton(AF_INET, host_ip, &serveraddr.sin_addr) != 1) {
+        fprintf(stderr, "bad listen address '%s'\n", host_ip);
+        close(sockfd);
+        return -1;
+    }
 
     if (-1 == bind(sockfd, (struct sockaddr *)&serveraddr, sizeof(struct sockaddr))) {
-        perror("bind");
+        fprintf(stderr, "bind %s:%d: %s\n", host_ip, port, strerror(errno));
+        close(sockfd);
         return -1;
     }
 
@@ -318,9 +331,9 @@ int net_repl_broadcast(const char *data, int len) {
     return 0; // no replicas: nothing to do
 }
 
-int proactor_start(unsigned short port, msg_handler handler, int master_fd) {
+int proactor_start(const char *host_ip, unsigned short port, msg_handler handler, int master_fd) {
 
-    int sockfd  = p_init_server(port);
+    int sockfd  = p_init_server(host_ip, port);
     if (sockfd < 0) {
         return -1;
     }
@@ -422,6 +435,6 @@ int proactor_start(unsigned short port, msg_handler handler, int master_fd) {
     }
 }
 
-int net_start(unsigned short port, msg_handler handler, int master_fd) {
-    return proactor_start(port, handler, master_fd);
+int net_start(const char *host_ip, unsigned short port, msg_handler handler, int master_fd) {
+    return proactor_start(host_ip, port, handler, master_fd);
 }

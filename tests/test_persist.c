@@ -35,10 +35,8 @@ static void setup(void) {
     // every engine gets its own 1 MB pool with 32-byte blocks:
     // strings of 32 bytes or more fall back to malloc
     struct kvs_config cfg;
-    for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
-        cfg.pool[eng].mempool_size       = 1 << 20;
-        cfg.pool[eng].mempool_block_size = 32;
-    }
+    cfg.pool.mempool_size       = 1 << 20;
+    cfg.pool.mempool_block_size = 32;
     assert(kvs_engine_init(&cfg) == 0);
 }
 
