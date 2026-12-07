@@ -18,6 +18,7 @@
  * before on this server): the test stops at the first such key and says which one.
  * With "mempool-size 10m" + "mempool-block-size 32" the hash engine fills up first,
  * after about 5 runs with different characters.
+ * test_kvstore_read_50k <c> reads them back and checks every value.
  */
 #include <stdio.h>
 #include <string.h>
@@ -25,25 +26,7 @@
 #include <unistd.h>
 
 #include "net_util.h"
-
-#define SERVER_IP   "127.0.0.1"
-#define SERVER_PORT 9999
-
-struct engine_case {
-    const char *name;
-    const char *prefix;     // command prefix
-    const char *key_prefix; // key i is <c><key_prefix><i>
-    const char *val_prefix; // value i is <c><val_prefix><i>
-    int         count;      // pairs written to this engine
-};
-
-static const struct engine_case cases[] = {
-    {"array",    "A",  "arrk_", "arrv_", 10000},
-    {"hash",     "H",  "hk_",   "hv_",   20000},
-    {"rbtree",   "RB", "rbk_",  "rbv_",  10000},
-    {"skiplist", "S",  "sk_",   "sv_",   10000},
-};
-#define NUM_ENGINES ((int)(sizeof(cases) / sizeof(cases[0])))
+#include "kvstore_50k_cases.h"
 
 static double now_sec(void) {
     struct timeval tv;
