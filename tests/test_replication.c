@@ -22,10 +22,11 @@
  * prefixes[i % 4] (ASET / HSET / RBSET / SSET ...), so all four engines replicate.
  *
  * Typical run (see .ai/replication-phase1.md):
- *   master:  kvstore 9096                           -> fill 127.0.0.1 9096
- *                                                   -> sync 127.0.0.1 9096
- *   replica: kvstore 9097 --replicaof 127.0.0.1 9096
- *                                                   -> check 127.0.0.1 9097
+ *   master:  kvstore --config m.conf   (port 9096)                     -> fill 127.0.0.1 9096
+ *                                                                     -> sync 127.0.0.1 9096
+ *   replica: kvstore --config r.conf   (port 9097, role replica,
+ *                                       master-ip 127.0.0.1, master-port 9096)
+ *                                                                     -> check 127.0.0.1 9097
  *
  * Commands go in batches of BATCH and each batch's replies are read before the next
  * batch is sent. Sending everything first would deadlock: the server does either a

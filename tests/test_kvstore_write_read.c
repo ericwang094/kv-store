@@ -9,7 +9,7 @@
  *   skiplist  SSET/SGET sk_1   .. sk_50000     sv_1   .. sv_50000
  *
  * usage: test_kvstore_write_read  (no arguments; the server must listen on SERVER_IP:SERVER_PORT)
- *   ./out/kvstore 9999 &
+ *   ./out/kvstore --config <a file with "port 9999"> &
  *   ./out/test_kvstore_write_read
  * One command at a time: send it, wait for its reply, then send the next.
  *
@@ -85,10 +85,10 @@ static void read_entries(int connfd, const struct engine_case *c) {
     }
 }
 
-void test_kvstore_400k_write(int connfd) {
+void test_kvstore_write_read(int connfd) {
     struct engine_result res[NUM_ENGINES];
 
-    printf("test_kvstore_400k_write: %d entries x %d engines\n", ENTRIES_PER_ENGINE, NUM_ENGINES);
+    printf("test_kvstore_write_read: %d entries x %d engines\n", ENTRIES_PER_ENGINE, NUM_ENGINES);
 
     // all writes first, then all reads: every key is read back only after all four engines
     // hold their data, so one engine overwriting another's keys would show up
@@ -121,19 +121,19 @@ void test_kvstore_400k_write(int connfd) {
     long all = n * NUM_ENGINES;
     printf("%-9s %12.0f %12.0f %12.0f\n", "kvstore", qps(all, w_sum), qps(all, r_sum),
            qps(2 * all, total_sec));
-    printf("test_kvstore_400k_write -> pass: %ld SET + %ld GET matched in %.2f s\n", all, all,
+    printf("test_kvstore_write_read -> pass: %ld SET + %ld GET matched in %.2f s\n", all, all,
            total_sec);
 }
 
 int main(void) {
     int connfd = connect_tcp_server(SERVER_IP, SERVER_PORT);
     if (connfd < 0) {
-        printf("cannot connect to %s:%d, start the server first: ./out/kvstore %d\n", SERVER_IP,
-               SERVER_PORT, SERVER_PORT);
+        printf("cannot connect to %s:%d, start a server with \"port %d\" in its config first\n",
+               SERVER_IP, SERVER_PORT, SERVER_PORT);
         return -1;
     }
 
-    test_kvstore_400k_write(connfd);
+    test_kvstore_write_read(connfd);
 
     close(connfd);
     return 0;

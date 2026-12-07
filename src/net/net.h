@@ -15,12 +15,13 @@
 // The rest (a partial line, or lines left for lack of response space) stays for the next call.
 typedef int (*msg_handler)(char *msg, int length, char *response, int *consumed);
 
+// host_ip: IPv4 address to listen on ("0.0.0.0" = every interface).
 // master_fd: on a replica, the connection to the master after the full sync; -1 otherwise.
 // Only returns on error.
-int reactor_start(unsigned short port, msg_handler handler, int master_fd);
-int proactor_start(unsigned short port, msg_handler handler, int master_fd);
+int reactor_start(const char *host_ip, unsigned short port, msg_handler handler, int master_fd);
+int proactor_start(const char *host_ip, unsigned short port, msg_handler handler, int master_fd);
 // whichever network layer is linked
-int net_start(unsigned short port, msg_handler handler, int master_fd);
+int net_start(const char *host_ip, unsigned short port, msg_handler handler, int master_fd);
 
 // fd of the connection whose lines the handler is running; set by the network layer
 extern int g_cur_fd;

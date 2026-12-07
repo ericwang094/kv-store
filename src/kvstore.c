@@ -332,42 +332,37 @@ static void kvs_shutdown(void) {
 // replica: skips the local files (the master's snapshot replaces them anyway) and never opens
 //          the AOF; after the full sync, snapshot mode saves the synced data to dump.kvs
 int main(int argc, char *argv[]) {
-    int         is_replica  = 0;
-    const char *master_host = NULL;
-    int         master_port = 0;
+    // everything else (listen address, port, role, master) comes from the config file
     const char *config_path = NULL;
-
-    int args_ok = argc >= 2;
-    for (int i = 2; args_ok && i < argc; i++) {
-        if (strcmp(argv[i], "--replicaof") == 0 && i + 2 < argc) {
-            is_replica  = 1;
-            master_host = argv[i + 1];
-            master_port = atoi(argv[i + 2]);
-            i += 2;
-        } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
-            config_path = argv[i + 1];
-            i += 1;
-        } else {
-            args_ok = 0;
-        }
-    }
-    if (!args_ok) {
-        printf("usage: %s <port> [--config <file>] [--replicaof <master_host> <master_port>]\n", argv[0]);
+    if (argc == 3 && strcmp(argv[1], "--config") == 0) {
+        config_path = argv[2];
+    } else if (argc != 1) {
+        printf("usage: %s [--config <file>]   (default file: %s)\n", argv[0], KVS_CONFIG_PATH);
         return -1;
     }
 
-    // --config must exist; the default kvstore.conf is optional
-    if (kvs_config_load(config_path ? config_path : KVS_CONFIG_PATH, config_path != NULL) != 0) {
+    // every setting comes from this file, so it must exist (no defaults)
+    if (kvs_config_load(config_path ? config_path : KVS_CONFIG_PATH) != 0) {
         printf("refuse to start: bad config\n");
         return -1;
     }
-    printf("config: persistence %s\n", kvs_persist_name(g_cfg.persistence));
-    for (int i = KVS_ENGINE_START; i < KVS_ENGINE_END; i++) {
-        printf("config: %-8s mempool-size %zu, mempool-block-size %zu\n", kvs_engine_name(i),
-               g_cfg.pool[i].mempool_size, g_cfg.pool[i].mempool_block_size);
-    }
 
-    int port     = atoi(argv[1]);
+    const char    *host_ip     = g_cfg.server.host_ip;
+    unsigned short port        = g_cfg.server.port;
+    int            is_replica  = g_cfg.repl.role == KVS_ROLE_REPLICA;
+    const char    *master_host = g_cfg.repl.master_ip;
+    int            master_port = g_cfg.repl.master_port;
+
+    printf("config: listen %s:%d\n", host_ip, port);
+    if (is_replica) {
+        printf("config: role replica of %s:%d\n", master_host, master_port);
+    } else {
+        printf("config: role master\n");
+    }
+    printf("config: persistence %s\n", kvs_persist_name(g_cfg.persistence));
+    printf("config: mempool-size %zu, mempool-block-size %zu (each engine)\n", g_cfg.pool.mempool_size,
+           g_cfg.pool.mempool_block_size);
+
     g_is_replica = is_replica;
     int ret = init_kvengine();
     if (ret != 0) {
@@ -416,7 +411,7 @@ int main(int argc, char *argv[]) {
     }
 
     // reactor (epoll) or proactor (io_uring), chosen by NET_SRC in the Makefile
-    net_start(port, kvs_protocol, master_fd);
+    net_start(host_ip, port, kvs_protocol, master_fd);
 
     kvs_shutdown();
     return -1; // net_start only returns on error

@@ -23,7 +23,7 @@ enum {
 
 struct kvs_config; // config/config.h
 
-// create all four engines, each with its own memory pool sized by cfg->pool[eng].
+// create all four engines, each with its own memory pool shaped by cfg->pool.
 // 0 ok, -1 on error (nothing left created)
 int   kvs_engine_init(const struct kvs_config *cfg);
 void  kvs_engine_destroy(void); // every engine, then its pool

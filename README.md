@@ -15,13 +15,19 @@ make test                         # 单元测试：内存池、哈希表、数�
 ## 运行
 
 ```bash
-./out/kvstore <port> [--config <file>] [--replicaof <master_host> <master_port>]
+./out/kvstore [--config <file>]                  # 不带参数时读取当前目录下的 kvstore.conf
 
-./out/kvstore 9000                                  # 主节点
-./out/kvstore 9001 --replicaof 127.0.0.1 9000       # 从节点
+./out/kvstore                                   # 主节点：kvstore.conf，端口 9000
+./out/kvstore --config kvstore-replica.conf     # 从节点：端口 9001，跟随 127.0.0.1:9000
 ```
 
-启动时读取当前目录下的 `kvstore.conf`（可用 `--config` 指定其他文件）。`persistence` 选择持久化方式：`snapshot`（默认）或 `aof`。每个引擎有自己的内存池，可配置池的总大小 `mempool-size` 和块大小 `mempool-block-size`：不带前缀的设置作用于所有引擎，`hash.mempool-size 64m` 这样带引擎名的设置只覆盖该引擎。
+主从节点在同一台机器上时，要放在不同的目录里运行，否则它们会写同一个 `dump.kvs` / `append.aof`。
+
+所有设置都在配置文件里，命令行只能用 `--config` 指定文件。程序里没有内置默认值，除了 `role`（以及只给从节点用的 `master-ip` / `master-port`），每一项都必须写在配置文件里。配置文件按用途分成几组：
+- **server**：`host-ip` 是监听地址（`0.0.0.0` 表示所有网卡）；`port` 是监听端口。
+- **replication**：`role` 取 `master` 或 `replica`，不写时为 `master`。从节点还必须填 `master-ip` 和 `master-port`，主节点不能填这两项。
+- **persistence**：`persistence` 选择持久化方式：`snapshot` 或 `aof`。
+- **memory pool**：每个引擎有自己的内存池，四个池都使用同样的总大小 `mempool-size` 和块大小 `mempool-block-size`。
 
 客户端用任意 TCP 工具连接即可，每行一条命令。命令前缀决定使用哪个存储引擎，每个引擎的 key 互相独立：
 

@@ -3,6 +3,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -126,21 +127,30 @@ static int set_nonblocking(int fd) {
     return 0;
 }
 
-static int r_init_server(unsigned short port) {
+static int r_init_server(const char *host_ip, unsigned short port) {
     int sockfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sockfd < 0) {
         perror("socket");
         return -1;
     }
 
+    // the port is fixed by the config: let a restarted server bind it while connections of the
+    // previous run are still in TIME_WAIT (otherwise "Address already in use" for ~60 s)
+    int reuse = 1;
+    setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
     struct sockaddr_in servaddr;
     memset(&servaddr, 0, sizeof(servaddr));
-    servaddr.sin_family      = AF_INET;
-    servaddr.sin_addr.s_addr = htonl(INADDR_ANY);
-    servaddr.sin_port        = htons(port);
+    servaddr.sin_family = AF_INET;
+    servaddr.sin_port   = htons(port);
+    if (inet_pton(AF_INET, host_ip, &servaddr.sin_addr) != 1) {
+        fprintf(stderr, "bad listen address '%s'\n", host_ip);
+        close(sockfd);
+        return -1;
+    }
 
     if (bind(sockfd, (struct sockaddr *)&servaddr, sizeof(servaddr)) < 0) {
-        perror("bind");
+        fprintf(stderr, "bind %s:%d: %s\n", host_ip, port, strerror(errno));
         close(sockfd);
         return -1;
     }
@@ -508,7 +518,7 @@ int net_repl_broadcast(const char *data, int len) {
 
 // ---- main loop ----
 
-int reactor_start(unsigned short port, msg_handler handler, int master_fd) {
+int reactor_start(const char *host_ip, unsigned short port, msg_handler handler, int master_fd) {
     kvs_handler = handler;
 
     for (int i = 0; i < MAX_CONN; i++) {
@@ -521,7 +531,7 @@ int reactor_start(unsigned short port, msg_handler handler, int master_fd) {
         return -1;
     }
 
-    int listenfd = r_init_server(port);
+    int listenfd = r_init_server(host_ip, port);
     if (listenfd < 0 || listenfd >= MAX_CONN) {
         return -1;
     }
@@ -574,6 +584,6 @@ int reactor_start(unsigned short port, msg_handler handler, int master_fd) {
     }
 }
 
-int net_start(unsigned short port, msg_handler handler, int master_fd) {
-    return reactor_start(port, handler, master_fd);
+int net_start(const char *host_ip, unsigned short port, msg_handler handler, int master_fd) {
+    return reactor_start(host_ip, port, handler, master_fd);
 }
