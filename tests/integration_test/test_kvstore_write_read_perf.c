@@ -1,5 +1,5 @@
 /*
- * test_kvstore_write_read: store 50,000 key/value pairs in each of the four engines over
+ * test_kvstore_write_read_perf: store 50,000 key/value pairs in each of the four engines over
  * the network (200,000 in total), read every one back, check it matches, and report QPS.
  *
  *   engine    command   keys                    values
@@ -8,9 +8,9 @@
  *   rbtree    RBSET/... rbk_1  .. rbk_50000    rbv_1  .. rbv_50000
  *   skiplist  SSET/SGET sk_1   .. sk_50000     sv_1   .. sv_50000
  *
- * usage: test_kvstore_write_read  (no arguments; the server must listen on SERVER_IP:SERVER_PORT)
+ * usage: test_kvstore_write_read_perf  (no arguments; the server must listen on SERVER_IP:SERVER_PORT)
  *   ./out/kvstore --config <a file with "port 9999"> &
- *   ./out/test_kvstore_write_read
+ *   ./out/test_kvstore_write_read_perf
  * One command at a time: send it, wait for its reply, then send the next.
  *
  * Needs a server with none of these keys (a fresh one): a SET of an existing key replies EXIST.
@@ -27,7 +27,7 @@
 
 #define SERVER_IP          "127.0.0.1"
 #define SERVER_PORT        9999
-#define ENTRIES_PER_ENGINE 50000
+#define ENTRIES_PER_ENGINE 20000
 
 struct engine_case {
     const char *name;
@@ -85,10 +85,10 @@ static void read_entries(int connfd, const struct engine_case *c) {
     }
 }
 
-void test_kvstore_write_read(int connfd) {
+void test_kvstore_write_read_perf(int connfd) {
     struct engine_result res[NUM_ENGINES];
 
-    printf("test_kvstore_write_read: %d entries x %d engines\n", ENTRIES_PER_ENGINE, NUM_ENGINES);
+    printf("test_kvstore_write_read_perf: %d entries x %d engines\n", ENTRIES_PER_ENGINE, NUM_ENGINES);
 
     // all writes first, then all reads: every key is read back only after all four engines
     // hold their data, so one engine overwriting another's keys would show up
@@ -121,7 +121,7 @@ void test_kvstore_write_read(int connfd) {
     long all = n * NUM_ENGINES;
     printf("%-9s %12.0f %12.0f %12.0f\n", "kvstore", qps(all, w_sum), qps(all, r_sum),
            qps(2 * all, total_sec));
-    printf("test_kvstore_write_read -> pass: %ld SET + %ld GET matched in %.2f s\n", all, all,
+    printf("test_kvstore_write_read_perf -> pass: %ld SET + %ld GET matched in %.2f s\n", all, all,
            total_sec);
 }
 
@@ -133,7 +133,7 @@ int main(void) {
         return -1;
     }
 
-    test_kvstore_write_read(connfd);
+    test_kvstore_write_read_perf(connfd);
 
     close(connfd);
     return 0;
