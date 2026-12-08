@@ -69,3 +69,77 @@ king
 | 红黑树 | 30,678 | 35,830 | 33,054 |
 | 跳表 | 31,382 | 33,996 | 32,637 |
 | **kvstore 整体** | **19,702** | **22,266** | **20,906** |
+
+
+## Integration Test
+
+### 性能测试
+
+性能部分的数据是由性能测试得来的。 我们通过向程序输入5万条数据/每个测试引擎，总计20万数据
+
+```
+make all
+./out/test_kvstore_write_read_perf.c
+```
+
+### 备份测试
+
+通过备份测试，我们确保kvstore 能够正确的将数据保存在本地的文件中。重启kvstore后，也能正确的读取本地的文件
+
+测试流程:
+- 全量持久化
+    - 更改 `kvstore.conf` 将 `persistenec` 设置成snapshot
+    - 开启 kvstore
+    - 写入5万条混有所有存储引擎的数据
+    - 发送save 命令
+    - 关闭 kvstore
+    - 重启 kvstore
+    - 测试用例读取健值对确保数据正确
+    ```
+    # 开启kvstore
+    ./out/kvstore 
+
+    # 写入特殊前缀 `a` 数据 五万条
+    ./out/test_kvstore_write50k a
+
+    # 发送 save 命令
+    # <ctl>+c 关闭kvstore
+    # 重启
+    ./out/kvstore
+
+    # 读取数据确保正确
+    ./out/kvstore_read_50k a
+    ```
+
+- 增量j持久化
+    - 更改 `kvstore.conf` 将 `persistenec` 设置成aof
+    - 开启 kvstore
+    - 写入5万条混有所有存储引擎的数据
+    - 关闭 kvstore
+    - 重启 kvstore
+    - 测试用例读取健值对确保数据正确
+    ```
+    # 开启kvstore
+    ./out/kvstore 
+
+    # 写入特殊前缀 `a` 数据 五万条
+    ./out/test_kvstore_write50k a
+
+    # <ctl>+c 关闭kvstore
+    # 重启
+    ./out/kvstore
+
+    # 读取数据确保正确
+    ./out/kvstore_read_50k a
+    ```
+
+### 主从测试
+
+测试流程
+
+- 开启kvstore
+- 写入5万条混有所有存储引擎的数据
+- 在另一台主机, 从主机上启动slave
+- 在主 主机上写入新5万条数据
+- 在从主机 上读取数据, 验证数据一致
+
