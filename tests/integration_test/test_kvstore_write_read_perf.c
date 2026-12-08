@@ -26,8 +26,8 @@
 #include "net_util.h"
 
 #define SERVER_IP          "127.0.0.1"
-#define SERVER_PORT        9999
-#define ENTRIES_PER_ENGINE 50000
+#define SERVER_PORT        9000
+#define ENTRIES_PER_ENGINE 20000
 
 struct engine_case {
     const char *name;

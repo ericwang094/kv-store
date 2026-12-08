@@ -1,3 +1,4 @@
 -Isrc
+-Itests
 -Wall
 -Wextra

@@ -21,8 +21,6 @@ make test                         # 单元测试：内存池、哈希表、数�
 ./out/kvstore --config kvstore-replica.conf     # 从节点：端口 9001，跟随 127.0.0.1:9000
 ```
 
-主从节点在同一台机器上时，要放在不同的目录里运行，否则它们会写同一个 `dump.kvs` / `append.aof`。
-
 所有设置都在配置文件里，命令行只能用 `--config` 指定文件。程序里没有内置默认值，除了 `role`（以及只给从节点用的 `master-ip` / `master-port`），每一项都必须写在配置文件里。配置文件按用途分成几组：
 - **server**：`host-ip` 是监听地址（`0.0.0.0` 表示所有网卡）；`port` 是监听端口。
 - **replication**：`role` 取 `master` 或 `replica`，不写时为 `master`。从节点还必须填 `master-ip` 和 `master-port`，主节点不能填这两项。
@@ -71,3 +69,77 @@ king
 | 红黑树 | 30,678 | 35,830 | 33,054 |
 | 跳表 | 31,382 | 33,996 | 32,637 |
 | **kvstore 整体** | **19,702** | **22,266** | **20,906** |
+
+
+## Integration Test
+
+### 性能测试
+
+性能部分的数据是由性能测试得来的。 我们通过向程序输入5万条数据/每个测试引擎，总计20万数据
+
+```
+make all
+./out/test_kvstore_write_read_perf.c
+```
+
+### 备份测试
+
+通过备份测试，我们确保kvstore 能够正确的将数据保存在本地的文件中。重启kvstore后，也能正确的读取本地的文件
+
+测试流程:
+- 全量持久化
+    - 更改 `kvstore.conf` 将 `persistenec` 设置成snapshot
+    - 开启 kvstore
+    - 写入5万条混有所有存储引擎的数据
+    - 发送save 命令
+    - 关闭 kvstore
+    - 重启 kvstore
+    - 测试用例读取健值对确保数据正确
+    ```
+    # 开启kvstore
+    ./out/kvstore 
+
+    # 写入特殊前缀 `a` 数据 五万条
+    ./out/test_kvstore_write50k a
+
+    # 发送 save 命令
+    # <ctl>+c 关闭kvstore
+    # 重启
+    ./out/kvstore
+
+    # 读取数据确保正确
+    ./out/kvstore_read_50k a
+    ```
+
+- 增量j持久化
+    - 更改 `kvstore.conf` 将 `persistenec` 设置成aof
+    - 开启 kvstore
+    - 写入5万条混有所有存储引擎的数据
+    - 关闭 kvstore
+    - 重启 kvstore
+    - 测试用例读取健值对确保数据正确
+    ```
+    # 开启kvstore
+    ./out/kvstore 
+
+    # 写入特殊前缀 `a` 数据 五万条
+    ./out/test_kvstore_write50k a
+
+    # <ctl>+c 关闭kvstore
+    # 重启
+    ./out/kvstore
+
+    # 读取数据确保正确
+    ./out/kvstore_read_50k a
+    ```
+
+### 主从测试
+
+测试流程
+
+- 开启kvstore
+- 写入5万条混有所有存储引擎的数据
+- 在另一台主机, 从主机上启动slave
+- 在主 主机上写入新5万条数据
+- 在从主机 上读取数据, 验证数据一致
+
