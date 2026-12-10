@@ -10,20 +10,11 @@
  * header is a dummy node with KVS_SKIPLIST_MAX_LEVEL forward pointers.
  * Level 0 is a sorted singly linked list of every node; each higher level
  * holds a random subset (p = 1/2) of the level below and is used to jump
- * ahead. Keys are compared with strcmp, so traversal is in sorted order.
+ * ahead. Keys are compared with kvs_key_cmp (bytes, then length), so traversal is in sorted order.
  *
  * A node only allocates forward[] for its own level, so most nodes are small
  * enough to come from the mem pool.
  */
-
-static char *_dup_string(mempool_t *m, const char *str) {
-    size_t len  = strlen(str);
-    char  *copy = kvs_malloc(m, len + 1);
-    if (copy == NULL)
-        return NULL;
-    memcpy(copy, str, len + 1); // includes the trailing '\0'
-    return copy;
-}
 
 static void _free_node(mempool_t *m, skiplist_node_t *node) {
     kvs_free(m, node->key);
@@ -39,24 +30,28 @@ static int _random_level(void) {
     return level;
 }
 
-static skiplist_node_t *_create_node(mempool_t *m, int level, char *key, char *value) {
+static skiplist_node_t *_create_node(mempool_t *m, int level, const char *key, size_t klen,
+                                     const char *value, size_t vlen) {
     size_t           size = sizeof(skiplist_node_t) + level * sizeof(skiplist_node_t *);
     skiplist_node_t *node = (skiplist_node_t *)kvs_malloc(m, size);
     if (!node)
         return NULL;
 
-    node->key = _dup_string(m, key);
+    node->key = kvs_memdup(m, key, klen);
     if (node->key == NULL) {
         kvs_free(m, node);
         return NULL;
     }
 
-    node->value = _dup_string(m, value);
+    node->value = kvs_memdup(m, value, vlen);
     if (node->value == NULL) {
         kvs_free(m, node->key);
         kvs_free(m, node);
         return NULL;
     }
+
+    node->klen = klen;
+    node->vlen = vlen;
 
     node->level = level;
     for (int i = 0; i < level; i++)
@@ -70,11 +65,12 @@ static skiplist_node_t *_create_node(mempool_t *m, int level, char *key, char *v
  * whose key is < key, i.e. the node whose forward[i] would point at key.
  * Returns the level-0 successor (the node with key, if it exists).
  */
-static skiplist_node_t *_find(kvs_skiplist_t *inst, const char *key, skiplist_node_t **update) {
+static skiplist_node_t *_find(kvs_skiplist_t *inst, const char *key, size_t klen,
+                              skiplist_node_t **update) {
     skiplist_node_t *x = inst->header;
 
     for (int i = inst->level - 1; i >= 0; i--) {
-        while (x->forward[i] && strcmp(x->forward[i]->key, key) < 0)
+        while (x->forward[i] && kvs_key_cmp(x->forward[i]->key, x->forward[i]->klen, key, klen) < 0)
             x = x->forward[i];
         if (update)
             update[i] = x;
@@ -83,9 +79,14 @@ static skiplist_node_t *_find(kvs_skiplist_t *inst, const char *key, skiplist_no
     return x->forward[0];
 }
 
-static skiplist_node_t *_search(kvs_skiplist_t *inst, const char *key) {
-    skiplist_node_t *x = _find(inst, key, NULL);
-    if (x && strcmp(x->key, key) == 0)
+// x is key's node: _find stopped at it
+static int _is_key(const skiplist_node_t *x, const char *key, size_t klen) {
+    return x != NULL && kvs_key_eq(x->key, x->klen, key, klen);
+}
+
+static skiplist_node_t *_search(kvs_skiplist_t *inst, const char *key, size_t klen) {
+    skiplist_node_t *x = _find(inst, key, klen, NULL);
+    if (_is_key(x, key, klen))
         return x;
     return NULL;
 }
@@ -132,13 +133,13 @@ void kvs_skiplist_destory(kvs_skiplist_t *inst) {
 }
 
 // return < 0 error, == 0 success, > 0 already exists
-int kvs_skiplist_set(kvs_skiplist_t *inst, char *key, char *value) {
+int kvs_skiplist_set(kvs_skiplist_t *inst, const char *key, size_t klen, const char *value, size_t vlen) {
     if (!inst || !inst->header || !key || !value)
         return -1;
 
     skiplist_node_t *update[KVS_SKIPLIST_MAX_LEVEL];
-    skiplist_node_t *x = _find(inst, key, update);
-    if (x && strcmp(x->key, key) == 0)
+    skiplist_node_t *x = _find(inst, key, klen, update);
+    if (_is_key(x, key, klen))
         return 1; // exist
 
     int level = _random_level();
@@ -149,7 +150,7 @@ int kvs_skiplist_set(kvs_skiplist_t *inst, char *key, char *value) {
         inst->level = level;
     }
 
-    skiplist_node_t *node = _create_node(inst->pool, level, key, value);
+    skiplist_node_t *node = _create_node(inst->pool, level, key, klen, value, vlen);
     if (node == NULL)
         return -2; // raising inst->level without a node is harmless
 
@@ -163,22 +164,27 @@ int kvs_skiplist_set(kvs_skiplist_t *inst, char *key, char *value) {
     return 0;
 }
 
-char *kvs_skiplist_get(kvs_skiplist_t *inst, char *key) {
+// the stored value (its length in *vlen, if vlen is not NULL), NULL if not stored
+const char *kvs_skiplist_get(kvs_skiplist_t *inst, const char *key, size_t klen, size_t *vlen) {
     if (!inst || !inst->header || !key)
         return NULL;
 
-    skiplist_node_t *node = _search(inst, key);
-    return node ? node->value : NULL;
+    skiplist_node_t *node = _search(inst, key, klen);
+    if (node == NULL)
+        return NULL;
+    if (vlen)
+        *vlen = node->vlen;
+    return node->value;
 }
 
 // return < 0 error, == 0 success, > 0 not exist
-int kvs_skiplist_del(kvs_skiplist_t *inst, char *key) {
+int kvs_skiplist_del(kvs_skiplist_t *inst, const char *key, size_t klen) {
     if (!inst || !inst->header || !key)
         return -1;
 
     skiplist_node_t *update[KVS_SKIPLIST_MAX_LEVEL];
-    skiplist_node_t *x = _find(inst, key, update);
-    if (!x || strcmp(x->key, key) != 0)
+    skiplist_node_t *x = _find(inst, key, klen, update);
+    if (!_is_key(x, key, klen))
         return 1;
 
     for (int i = 0; i < x->level; i++)
@@ -196,32 +202,29 @@ int kvs_skiplist_del(kvs_skiplist_t *inst, char *key) {
 }
 
 // return < 0 error, == 0 success, > 0 not exist
-int kvs_skiplist_mod(kvs_skiplist_t *inst, char *key, char *value) {
+int kvs_skiplist_mod(kvs_skiplist_t *inst, const char *key, size_t klen, const char *value, size_t vlen) {
     if (!inst || !inst->header || !key || !value)
         return -1;
 
-    skiplist_node_t *node = _search(inst, key);
+    skiplist_node_t *node = _search(inst, key, klen);
     if (node == NULL)
         return 1;
 
     // allocate the new value first: on failure the old value is still valid
-    char *kvalue = _dup_string(inst->pool, value);
+    char *kvalue = kvs_memdup(inst->pool, value, vlen);
     if (kvalue == NULL)
         return -2;
 
     kvs_free(inst->pool, node->value);
     node->value = kvalue;
+    node->vlen  = vlen;
 
     return 0;
 }
 
 // return 0 exist, 1 not exist
-int kvs_skiplist_exist(kvs_skiplist_t *inst, char *key) {
-    char *value = kvs_skiplist_get(inst, key);
-    if (!value)
-        return 1;
-
-    return 0;
+int kvs_skiplist_exist(kvs_skiplist_t *inst, const char *key, size_t klen) {
+    return kvs_skiplist_get(inst, key, klen, NULL) != NULL ? 0 : 1;
 }
 
 int kvs_skiplist_count(kvs_skiplist_t *inst) { return inst ? inst->count : 0; }
@@ -231,7 +234,7 @@ int kvs_skiplist_traversal(kvs_skiplist_t *inst, kvs_traversal_cb cb, void *ctx)
         return -1;
 
     for (skiplist_node_t *node = inst->header->forward[0]; node != NULL; node = node->forward[0]) {
-        int ret = cb(node->key, node->value, ctx);
+        int ret = cb(node->key, node->klen, node->value, node->vlen, ctx);
         if (ret != 0)
             return ret;
     }

@@ -9,7 +9,9 @@
 
 typedef struct skiplist_node_s {
     char                   *key;
+    size_t                  klen;
     char                   *value;
+    size_t                  vlen;
     int                     level;     // number of forward pointers
     struct skiplist_node_s *forward[]; // forward[i]: next node on level i
 } skiplist_node_t;
@@ -27,11 +29,12 @@ typedef struct kvs_skiplist_s {
  */
 int   kvs_skiplist_create(mempool_t *m, kvs_skiplist_t *inst);
 void  kvs_skiplist_destory(kvs_skiplist_t *inst);
-int   kvs_skiplist_set(kvs_skiplist_t *inst, char *key, char *value);
-char *kvs_skiplist_get(kvs_skiplist_t *inst, char *key);
-int   kvs_skiplist_del(kvs_skiplist_t *inst, char *key);
-int   kvs_skiplist_mod(kvs_skiplist_t *inst, char *key, char *value);
-int   kvs_skiplist_exist(kvs_skiplist_t *inst, char *key);
+// keys and values are binary safe: (pointer, length), see kv_engine/kvs_types.h
+int         kvs_skiplist_set(kvs_skiplist_t *inst, const char *key, size_t klen, const char *value, size_t vlen);
+const char *kvs_skiplist_get(kvs_skiplist_t *inst, const char *key, size_t klen, size_t *vlen);
+int         kvs_skiplist_del(kvs_skiplist_t *inst, const char *key, size_t klen);
+int         kvs_skiplist_mod(kvs_skiplist_t *inst, const char *key, size_t klen, const char *value, size_t vlen);
+int         kvs_skiplist_exist(kvs_skiplist_t *inst, const char *key, size_t klen);
 int   kvs_skiplist_count(kvs_skiplist_t *inst);
 int   kvs_skiplist_traversal(kvs_skiplist_t *inst, kvs_traversal_cb cb, void *ctx);
 

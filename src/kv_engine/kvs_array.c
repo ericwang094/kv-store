@@ -12,19 +12,11 @@
  *   total: high-water mark, every slot at or after total is empty. Scans stop there.
  */
 
-static char *_dup_string(mempool_t *m, const char *str) {
-    size_t len  = strlen(str);
-    char  *copy = kvs_malloc(m, len + 1);
-    if (copy == NULL)
-        return NULL;
-    memcpy(copy, str, len + 1); // includes the trailing '\0'
-    return copy;
-}
-
 // index of key, -1 if not stored
-static int _find(kvs_array_t *inst, const char *key) {
+static int _find(kvs_array_t *inst, const char *key, size_t klen) {
     for (int i = 0; i < inst->total; i++) {
-        if (inst->table[i].key != NULL && strcmp(inst->table[i].key, key) == 0) {
+        kvs_array_item_t *item = &inst->table[i];
+        if (item->key != NULL && kvs_key_eq(item->key, item->klen, key, klen)) {
             return i;
         }
     }
@@ -69,11 +61,11 @@ void kvs_array_destory(kvs_array_t *inst) {
 }
 
 // return < 0 error (-1 also when the table is full), == 0 success, > 0 already exists
-int kvs_array_set(kvs_array_t *inst, char *key, char *value) {
+int kvs_array_set(kvs_array_t *inst, const char *key, size_t klen, const char *value, size_t vlen) {
     if (!inst || !inst->table || !key || !value)
         return -1;
 
-    if (_find(inst, key) >= 0)
+    if (_find(inst, key, klen) >= 0)
         return 1;
 
     // first hole below the high-water mark, else the slot right after it
@@ -90,18 +82,20 @@ int kvs_array_set(kvs_array_t *inst, char *key, char *value) {
         slot = inst->total;
     }
 
-    char *kcopy = _dup_string(inst->pool, key);
+    char *kcopy = kvs_memdup(inst->pool, key, klen);
     if (kcopy == NULL)
         return -2;
 
-    char *kvalue = _dup_string(inst->pool, value);
+    char *kvalue = kvs_memdup(inst->pool, value, vlen);
     if (kvalue == NULL) {
         kvs_free(inst->pool, kcopy);
         return -2;
     }
 
     inst->table[slot].key   = kcopy;
+    inst->table[slot].klen  = klen;
     inst->table[slot].value = kvalue;
+    inst->table[slot].vlen  = vlen;
     if (slot == inst->total)
         inst->total++;
     inst->count++;
@@ -109,27 +103,34 @@ int kvs_array_set(kvs_array_t *inst, char *key, char *value) {
     return 0;
 }
 
-char *kvs_array_get(kvs_array_t *inst, char *key) {
+// the stored value (its length in *vlen, if vlen is not NULL), NULL if not stored
+const char *kvs_array_get(kvs_array_t *inst, const char *key, size_t klen, size_t *vlen) {
     if (!inst || !inst->table || !key)
         return NULL;
 
-    int i = _find(inst, key);
-    return i >= 0 ? inst->table[i].value : NULL;
+    int i = _find(inst, key, klen);
+    if (i < 0)
+        return NULL;
+    if (vlen)
+        *vlen = inst->table[i].vlen;
+    return inst->table[i].value;
 }
 
 // return < 0 error, == 0 success, > 0 not exist
-int kvs_array_del(kvs_array_t *inst, char *key) {
+int kvs_array_del(kvs_array_t *inst, const char *key, size_t klen) {
     if (!inst || !inst->table || !key)
         return -1;
 
-    int i = _find(inst, key);
+    int i = _find(inst, key, klen);
     if (i < 0)
         return 1;
 
     kvs_free(inst->pool, inst->table[i].key);
     kvs_free(inst->pool, inst->table[i].value);
     inst->table[i].key   = NULL;
+    inst->table[i].klen  = 0;
     inst->table[i].value = NULL;
+    inst->table[i].vlen  = 0;
     inst->count--;
 
     // drop the empty slots at the end, so scans stop at the last stored key
@@ -140,28 +141,29 @@ int kvs_array_del(kvs_array_t *inst, char *key) {
 }
 
 // return < 0 error, == 0 success, > 0 not exist
-int kvs_array_mod(kvs_array_t *inst, char *key, char *value) {
+int kvs_array_mod(kvs_array_t *inst, const char *key, size_t klen, const char *value, size_t vlen) {
     if (!inst || !inst->table || !key || !value)
         return -1;
 
-    int i = _find(inst, key);
+    int i = _find(inst, key, klen);
     if (i < 0)
         return 1;
 
     // allocate the new value first: on failure the old value is still valid
-    char *kvalue = _dup_string(inst->pool, value);
+    char *kvalue = kvs_memdup(inst->pool, value, vlen);
     if (kvalue == NULL)
         return -2;
 
     kvs_free(inst->pool, inst->table[i].value);
     inst->table[i].value = kvalue;
+    inst->table[i].vlen  = vlen;
 
     return 0;
 }
 
 // return 0 exist, 1 not exist
-int kvs_array_exist(kvs_array_t *inst, char *key) {
-    return kvs_array_get(inst, key) != NULL ? 0 : 1;
+int kvs_array_exist(kvs_array_t *inst, const char *key, size_t klen) {
+    return kvs_array_get(inst, key, klen, NULL) != NULL ? 0 : 1;
 }
 
 int kvs_array_count(kvs_array_t *inst) { return inst ? inst->count : 0; }
@@ -173,7 +175,8 @@ int kvs_array_traversal(kvs_array_t *inst, kvs_traversal_cb cb, void *ctx) {
     for (int i = 0; i < inst->total; i++) {
         if (inst->table[i].key == NULL)
             continue;
-        int ret = cb(inst->table[i].key, inst->table[i].value, ctx);
+        kvs_array_item_t *item = &inst->table[i];
+        int ret = cb(item->key, item->klen, item->value, item->vlen, ctx);
         if (ret != 0)
             return ret;
     }

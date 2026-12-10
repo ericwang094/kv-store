@@ -7,7 +7,9 @@
 
 typedef struct hashnode_s {
     char              *key;
+    size_t             klen;
     char              *value;
+    size_t             vlen;
     struct hashnode_s *next;
 
 } hashnode_t;
@@ -29,11 +31,12 @@ typedef struct hashtable_s {
  */
 int   kvs_hash_create(mempool_t *m, kvs_hash_t *hash, int max_slots);
 void  kvs_hash_destory(kvs_hash_t *hash);
-int   kvs_hash_set(kvs_hash_t *hash, char *key, char *value);
-char *kvs_hash_get(kvs_hash_t *hash, char *key);
-int   kvs_hash_mod(kvs_hash_t *hash, char *key, char *value);
-int   kvs_hash_del(kvs_hash_t *hash, char *key);
-int   kvs_hash_exist(kvs_hash_t *hash, char *key);
+// keys and values are binary safe: (pointer, length), see kv_engine/kvs_types.h
+int         kvs_hash_set(kvs_hash_t *hash, const char *key, size_t klen, const char *value, size_t vlen);
+const char *kvs_hash_get(kvs_hash_t *hash, const char *key, size_t klen, size_t *vlen);
+int         kvs_hash_mod(kvs_hash_t *hash, const char *key, size_t klen, const char *value, size_t vlen);
+int         kvs_hash_del(kvs_hash_t *hash, const char *key, size_t klen);
+int         kvs_hash_exist(kvs_hash_t *hash, const char *key, size_t klen);
 int   kvs_hash_count(kvs_hash_t *hash);
 int   kvs_hash_traversal(kvs_hash_t *hash, kvs_traversal_cb cb, void *ctx);
 
