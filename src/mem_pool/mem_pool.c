@@ -113,3 +113,15 @@ void kvs_free(mempool_t *m, void *ptr) {
         free(ptr);
     }
 }
+
+char *kvs_memdup(mempool_t *m, const char *data, size_t len) {
+    char *copy = kvs_malloc(m, len + 1);
+    if (copy == NULL) {
+        return NULL;
+    }
+    if (len > 0) {
+        memcpy(copy, data, len);
+    }
+    copy[len] = '\0';
+    return copy;
+}
