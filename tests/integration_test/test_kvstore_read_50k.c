@@ -34,11 +34,13 @@ static double now_sec(void) {
 // GET entries 1..c->count of one engine and check each value matches its key.
 // testcase() exits with a message on the first mismatch.
 static void read_entries(int connfd, const struct engine_case *c, char ch) {
-    char msg[128], expect[64], label[64];
+    char msg[128], value[64], expect[80], label[64];
 
     for (int i = 1; i <= c->count; i++) {
         snprintf(msg, sizeof(msg), "%sGET %c%s%d\r\n", c->prefix, ch, c->key_prefix, i);
-        snprintf(expect, sizeof(expect), "%c%s%d\r\n", ch, c->val_prefix, i);
+        // the RESP reply of a GET: $<length>\r\n<value>\r\n
+        int vlen = snprintf(value, sizeof(value), "%c%s%d", ch, c->val_prefix, i);
+        snprintf(expect, sizeof(expect), "$%d\r\n%s\r\n", vlen, value);
         snprintf(label, sizeof(label), "%s GET %c%s%d", c->name, ch, c->key_prefix, i);
         testcase(connfd, msg, expect, label);
     }

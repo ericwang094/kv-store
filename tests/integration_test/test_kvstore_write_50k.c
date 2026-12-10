@@ -14,8 +14,8 @@
  *   ./out/test_kvstore_write_50k b    # 50,000 more pairs, none of them clash with run "a"
  * One command at a time: send it, wait for its reply, then send the next.
  *
- * Every SET must reply OK. EXIST means a key is already there (this character was used
- * before on this server): the test stops at the first such key and says which one.
+ * Every SET must reply +OK. "-ERR key exists" means a key is already there (this character
+ * was used before on this server): the test stops at the first such key and says which one.
  * With "mempool-size 10m" + "mempool-block-size 32" the hash engine fills up first,
  * after about 5 runs with different characters.
  * test_kvstore_read_50k <c> reads them back and checks every value.
@@ -43,7 +43,7 @@ static void write_entries(int connfd, const struct engine_case *c, char ch) {
         snprintf(msg, sizeof(msg), "%sSET %c%s%d %c%s%d\r\n", c->prefix, ch, c->key_prefix, i,
                  ch, c->val_prefix, i);
         snprintf(label, sizeof(label), "%s SET %c%s%d", c->name, ch, c->key_prefix, i);
-        testcase(connfd, msg, "OK\r\n", label);
+        testcase(connfd, msg, "+OK\r\n", label);
     }
 }
 

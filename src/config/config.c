@@ -155,6 +155,22 @@ static int check_pool(const char *path) {
     return 0;
 }
 
+// ===== limits (checked on every new write, see kvs_limit_config) =====
+
+static int apply_max_key_size(const char *path, int lineno, const char *value) {
+    (void)path;
+    (void)lineno;
+    g_cfg.limit.max_key_size = parse_size(value);
+    return 0;
+}
+
+static int apply_max_value_size(const char *path, int lineno, const char *value) {
+    (void)path;
+    (void)lineno;
+    g_cfg.limit.max_value_size = parse_size(value);
+    return 0;
+}
+
 // ===== every setting =====
 
 // there are no defaults: a required setting must be in the file. The optional ones start
@@ -174,6 +190,8 @@ static const struct kvs_setting settings[] = {
     {"persistence",        apply_persistence,        1},
     {"mempool-size",       apply_mempool_size,       1},
     {"mempool-block-size", apply_mempool_block_size, 1},
+    {"max-key-size",       apply_max_key_size,       1},
+    {"max-value-size",     apply_max_value_size,     1},
 };
 
 #define SETTING_COUNT (sizeof(settings) / sizeof(settings[0]))
