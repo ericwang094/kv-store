@@ -6,8 +6,10 @@ CFLAGS = -Wall -Wextra -g -Isrc
 NET_SRC ?= src/net/reactor.c
 NET_LIBS = $(if $(findstring proactor,$(NET_SRC)),-luring,)
 
-SERVER_SRC = src/kvstore.c src/mem_pool/mem_pool.c $(NET_SRC) src/persistence/snapshot.c src/persistence/aof.c src/persistence/persist_util.c src/replication/replication.c src/config/config.c
-SERVER_HDR = src/net/net.h src/mem_pool/mem_pool.h src/persistence/persist.h src/replication/repl.h src/config/config.h
+SERVER_SRC = src/kvstore.c src/mem_pool/mem_pool.c $(NET_SRC) src/persistence/snapshot.c src/persistence/aof.c src/persistence/persist_util.c src/replication/replication.c src/config/config.c \
+             src/protocol/resp.c src/common/kvs_buf.c
+SERVER_HDR = src/net/net.h src/mem_pool/mem_pool.h src/persistence/persist.h src/replication/repl.h src/config/config.h \
+             src/protocol/resp.h src/common/kvs_buf.h
 
 # all four engines in one server; the command prefix picks one (A / H / RB / S)
 ENGINE_SRC = src/kv_engine/engine.c src/kv_engine/kvs_array.c src/kv_engine/kvs_hash.c \
@@ -15,7 +17,7 @@ ENGINE_SRC = src/kv_engine/engine.c src/kv_engine/kvs_array.c src/kv_engine/kvs_
 ENGINE_HDR = src/kv_engine/engine.h src/kv_engine/kvs_types.h src/kv_engine/kvs_array.h \
              src/kv_engine/kvs_hash.h src/kv_engine/kvs_rbtree.h src/kv_engine/kvs_skiplist.h
 
-all: out/kvstore out/test_kv_store out/test_replication out/test_kvstore_write_read_perf out/test_kvstore_write_50k out/test_kvstore_read_50k
+all: out/kvstore out/test_kv_store out/test_replication out/test_kvstore_write_read_perf out/test_kvstore_write_50k out/test_kvstore_read_50k out/test_resp
 
 out/kvstore: $(SERVER_SRC) $(ENGINE_SRC) $(SERVER_HDR) $(ENGINE_HDR)
 	@mkdir -p out
@@ -36,6 +38,10 @@ out/test_kvstore_write_50k: tests/integration_test/test_kvstore_write_50k.c test
 out/test_kvstore_read_50k: tests/integration_test/test_kvstore_read_50k.c tests/integration_test/kvstore_50k_cases.h tests/net_util.c tests/net_util.h
 	@mkdir -p out
 	$(CC) $(CFLAGS) -O2 -Itests $(filter %.c,$^) -o $@
+
+out/test_resp: tests/integration_test/test_resp.c tests/net_util.c tests/net_util.h
+	@mkdir -p out
+	$(CC) $(CFLAGS) -Itests $(filter %.c,$^) -o $@ -lhiredis
 
 out/test_replication: tests/test_replication.c tests/net_util.c tests/net_util.h
 	@mkdir -p out

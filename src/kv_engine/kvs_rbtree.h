@@ -22,7 +22,9 @@ typedef struct _rbtree_node {
     struct _rbtree_node *left;
     struct _rbtree_node *parent;
     KEY_TYPE             key;
+    size_t               klen;
     char                *value;
+    size_t               vlen;
 } rbtree_node;
 
 typedef struct _rbtree {
@@ -40,11 +42,12 @@ typedef struct _rbtree kvs_rbtree_t;
  */
 int   kvs_rbtree_create(mempool_t *m, kvs_rbtree_t *inst);
 void  kvs_rbtree_destory(kvs_rbtree_t *inst);
-int   kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value);
-char *kvs_rbtree_get(kvs_rbtree_t *inst, char *key);
-int   kvs_rbtree_del(kvs_rbtree_t *inst, char *key);
-int   kvs_rbtree_mod(kvs_rbtree_t *inst, char *key, char *value);
-int   kvs_rbtree_exist(kvs_rbtree_t *inst, char *key);
+// keys and values are binary safe: (pointer, length), see kv_engine/kvs_types.h
+int         kvs_rbtree_set(kvs_rbtree_t *inst, const char *key, size_t klen, const char *value, size_t vlen);
+const char *kvs_rbtree_get(kvs_rbtree_t *inst, const char *key, size_t klen, size_t *vlen);
+int         kvs_rbtree_del(kvs_rbtree_t *inst, const char *key, size_t klen);
+int         kvs_rbtree_mod(kvs_rbtree_t *inst, const char *key, size_t klen, const char *value, size_t vlen);
+int         kvs_rbtree_exist(kvs_rbtree_t *inst, const char *key, size_t klen);
 int   kvs_rbtree_count(kvs_rbtree_t *inst);
 int   kvs_rbtree_traversal(kvs_rbtree_t *inst, kvs_traversal_cb cb, void *ctx);
 

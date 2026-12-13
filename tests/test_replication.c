@@ -42,15 +42,25 @@
 
 #include "net_util.h"
 
+#define READONLY_REPLY "-READONLY You can't write against a read only replica.\r\n"
 #define DEFAULT_KEYS  10000
 #define MAX_KEYS      99999 // key format rk%05d
 #define BATCH         100
 #define VALUE_LEN     100   // + '\0' stays within one 128-byte mem_pool block
-#define DEFAULT_MIN_SNAPSHOT (16 * 1024 + 1) // bigger than wbuffer (KVS_RESPONSE_MAX)
+#define DEFAULT_MIN_SNAPSHOT (16 * 1024 + 1) // more than one 16 KB batch of replies
 #define DEFAULT_STREAM_KEYS 1000
 #define STREAM_DEL_LAST     10   // stream: how many keys at the end get deleted
 #define MOD_DELTA           500000 // modified value of key i: make_value(i + MOD_DELTA)
 #define WAIT_TRIES          50   // stream: poll the replica every 100 ms, 5 s in total
+
+// the RESP reply GET gives for value: "$<len>\r\n<value>\r\n", or "$-1\r\n" (nil) for NULL.
+// Written to buf; returns its length
+static int bulk_reply(char *buf, const char *value) {
+    if (value == NULL) {
+        return sprintf(buf, "$-1\r\n");
+    }
+    return sprintf(buf, "$%zu\r\n%s\r\n", strlen(value), value);
+}
 
 // command prefix of each engine: A array, H hash, RB rbtree, S skiplist
 static const char *prefixes[] = {"A", "H", "RB", "S"};
@@ -81,7 +91,7 @@ static int cmd_fill(int connfd, int n) {
             make_key(key, i);
             make_value(value, i);
             blen += sprintf(batch + blen, "%sSET %s %s\r\n", prefix_of(i), key, value);
-            elen += sprintf(expect + elen, "OK\r\n");
+            elen += sprintf(expect + elen, "+OK\r\n");
         }
         // testcase exits on any non-OK reply (e.g. EXIST when the store is not empty)
         testcase(connfd, batch, expect, "fill");
@@ -103,7 +113,7 @@ static int cmd_check(int connfd, int n) {
             make_key(key, i);
             make_value(value, i);
             blen += sprintf(batch + blen, "%sGET %s\r\n", prefix_of(i), key);
-            elen += sprintf(expect + elen, "%s\r\n", value);
+            elen += bulk_reply(expect + elen, value);
         }
 
         send_msg(connfd, batch, blen);
@@ -114,19 +124,18 @@ static int cmd_check(int connfd, int n) {
         }
 
         // report the first key whose reply differs
-        char *got = result, *want = expect;
+        int  off = 0;
+        char want[VALUE_LEN + 32];
         for (int i = start; i < start + BATCH && i <= n; i++) {
-            char *got_end  = strstr(got, "\r\n");
-            char *want_end = strstr(want, "\r\n");
-            int   glen     = got_end ? (int)(got_end - got) : (int)strlen(got);
-            int   wlen     = (int)(want_end - want);
-            if (glen != wlen || strncmp(got, want, wlen) != 0) {
+            make_value(value, i);
+            int wlen = bulk_reply(want, value);
+            if (strncmp(result + off, want, wlen) != 0) {
                 make_key(key, i);
-                printf("==> FAILED -> check, key %s: got '%.*s', want '%.*s'\n", key, glen, got, wlen, want);
+                printf("==> FAILED -> check, key %s: got '%.*s', want '%s'\n", key, wlen,
+                       result + off, want);
                 exit(1);
             }
-            got  = got_end + 2;
-            want = want_end + 2;
+            off += wlen;
         }
         printf("==> FAILED -> check, replies differ (batch starting at %d)\n", start);
         exit(1);
@@ -211,7 +220,7 @@ static int cmd_sync(const char *ip, unsigned short port, long min_len) {
     if (probe < 0) {
         exit(1);
     }
-    testcase(probe, "HEXIST __sync_probe__\r\n", "NO EXIST\r\n", "sync-master-alive");
+    testcase(probe, "HEXIST __sync_probe__\r\n", ":0\r\n", "sync-master-alive");
     close(probe);
 
     printf("sync -> FULLSYNC %ld bytes received, master still serving\n", len);
@@ -250,7 +259,7 @@ static void write_range(int connfd, const char *op, const char *tag, int from, i
                 make_value(value, i + value_delta);
                 blen += sprintf(batch + blen, "%s%s %s %s\r\n", prefix_of(i), op, key, value);
             }
-            elen += sprintf(expect + elen, "OK\r\n");
+            elen += sprintf(expect + elen, "+OK\r\n");
         }
         testcase(connfd, batch, expect, op);
     }
@@ -276,15 +285,17 @@ static int read_lines(int connfd, char *buf, int cap, int nlines) {
     return 0;
 }
 
-// what GET key i should return on the replica after stream's writes
-static void stream_expected(char *buf, int i, int n) {
+// the reply GET key i should get on the replica after stream's writes (see bulk_reply)
+static int stream_expected(char *buf, int i, int n) {
+    char value[VALUE_LEN + 1];
     if (i > n - STREAM_DEL_LAST) {
-        strcpy(buf, "NO EXIST");
+        return bulk_reply(buf, NULL); // deleted
     } else if (i <= n / 2) {
-        make_value(buf, i + MOD_DELTA);
+        make_value(value, i + MOD_DELTA);
     } else {
-        make_value(buf, i);
+        make_value(value, i);
     }
+    return bulk_reply(buf, value);
 }
 
 // one pass over the replica: 1 if every key already shows the expected value
@@ -292,16 +303,18 @@ static int stream_replica_matches(int connfd, const char *tag, int n, int report
     static char batch[MAX_MSG_LENGTH];
     static char expect[MAX_MSG_LENGTH];
     static char result[MAX_MSG_LENGTH + 1];
-    char        key[32], value[VALUE_LEN + 1];
+    char        key[32];
 
     for (int start = 1; start <= n; start += BATCH) {
         int blen = 0, elen = 0, lines = 0;
         for (int i = start; i < start + BATCH && i <= n; i++) {
             make_tagged_key(key, tag, i);
-            stream_expected(value, i, n);
             blen += sprintf(batch + blen, "%sGET %s\r\n", prefix_of(i), key);
-            elen += sprintf(expect + elen, "%s\r\n", value);
-            lines++;
+            int rlen = stream_expected(expect + elen, i, n);
+            for (int j = elen; j < elen + rlen; j++) {
+                lines += expect[j] == '\n'; // a value reply is 2 lines, nil is 1
+            }
+            elen += rlen;
         }
         send_msg(connfd, batch, blen);
         if (read_lines(connfd, result, sizeof(result), lines) != 0) {
@@ -356,22 +369,22 @@ static int cmd_readonly(const char *ip, unsigned short port) {
     for (int e = 0; e < NUM_ENGINES; e++) {
         const char *p = prefixes[e];
         snprintf(cmd, sizeof(cmd), "%sSET __ro__ v\r\n", p);
-        testcase(connfd, cmd, "ERROR READONLY\r\n", "readonly SET");
+        testcase(connfd, cmd, READONLY_REPLY, "readonly SET");
         snprintf(cmd, sizeof(cmd), "%sMOD __ro__ v\r\n", p);
-        testcase(connfd, cmd, "ERROR READONLY\r\n", "readonly MOD");
+        testcase(connfd, cmd, READONLY_REPLY, "readonly MOD");
         snprintf(cmd, sizeof(cmd), "%sDEL __ro__\r\n", p);
-        testcase(connfd, cmd, "ERROR READONLY\r\n", "readonly DEL");
+        testcase(connfd, cmd, READONLY_REPLY, "readonly DEL");
         // reads still work, and the rejected SET did not happen
         snprintf(cmd, sizeof(cmd), "%sGET __ro__\r\n", p);
-        testcase(connfd, cmd, "NO EXIST\r\n", "readonly GET");
+        testcase(connfd, cmd, "$-1\r\n", "readonly GET");
         snprintf(cmd, sizeof(cmd), "%sEXIST __ro__\r\n", p);
-        testcase(connfd, cmd, "NO EXIST\r\n", "readonly EXIST");
+        testcase(connfd, cmd, ":0\r\n", "readonly EXIST");
     }
-    testcase(connfd, "SAVE\r\n", "ERROR READONLY\r\n", "readonly SAVE");
-    testcase(connfd, "SYNC\r\n", "ERROR\r\n", "readonly SYNC");
+    testcase(connfd, "SAVE\r\n", READONLY_REPLY, "readonly SAVE");
+    testcase(connfd, "SYNC\r\n", "-ERR SYNC is not available on a replica\r\n", "readonly SYNC");
     // one pipeline mixing both: replies stay in order
     testcase(connfd, "HGET __ro__\r\nRBSET __ro__ v\r\nSEXIST __ro__\r\n",
-             "NO EXIST\r\nERROR READONLY\r\nNO EXIST\r\n", "readonly pipeline");
+             "$-1\r\n" READONLY_REPLY ":0\r\n", "readonly pipeline");
     close(connfd);
     printf("readonly -> writes rejected, reads served\n");
     return 0;
@@ -428,12 +441,15 @@ static int cmd_syncstream(const char *ip, unsigned short port, int n) {
     long len = atol(line + 9);
     recv_snapshot_bytes(repl, len);
 
-    char key[32], value[VALUE_LEN + 1], want[256], got[256];
+    // the master sends each write as a RESP array: *3 $<len> <cmd> $<len> <key> $<len> <value>
+    char key[32], value[VALUE_LEN + 1], cmd[16], want[256], got[256];
     for (int i = 1; i <= n; i++) {
         make_tagged_key(key, tag, i);
         make_value(value, i);
-        snprintf(want, sizeof(want), "%sSET %s %s", prefix_of(i), key, value);
-        if (read_line(repl, got, sizeof(got)) < 0) {
+        snprintf(cmd, sizeof(cmd), "%sSET", prefix_of(i));
+        int wlen = snprintf(want, sizeof(want), "*3\r\n$%zu\r\n%s\r\n$%zu\r\n%s\r\n$%zu\r\n%s\r\n",
+                            strlen(cmd), cmd, strlen(key), key, strlen(value), value);
+        if (recv_msg(repl, got, wlen) != wlen) {
             printf("==> FAILED -> syncstream, stream ended after %d of %d commands\n", i - 1, n);
             exit(1);
         }

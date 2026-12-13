@@ -18,33 +18,11 @@
 
 static msg_handler kvs_handler;
 
-/*
- * Bytes waiting to be sent, plus how far the sending has got.
- * Plain replies and the replication stream share one send path through this.
- *
- * data points either at a fixed array (cap == 0: never realloc'ed or freed)
- * or at a heap buffer (cap > 0, or data == NULL before the first append).
- */
-struct send_buf {
-    char *data;
-    int   len; // bytes to send in total
-    int   off; // bytes already sent
-    int   cap; // heap capacity; 0 for a fixed array
-};
-
 // only a connection that sent SYNC (master side) has one; NULL for everything else
 struct repl_link {
-    struct send_buf out; // FULLSYNC header + snapshot; stage 2 appends the write stream
+    struct kvs_buf out; // FULLSYNC header + snapshot
 };
 
-/*
- * TCP is a byte stream: one recv may hold several commands, or only part of one.
- * rbuf keeps the bytes that have not been handled yet (rlen of them); every recv
- * appends to it, the handler consumes the complete lines, and the rest (a partial
- * line) is moved to the front to wait for the next recv.
- *
- * Each connection has exactly one recv or send in flight at a time.
- */
 struct conn_info {
     int fd;
     int event;
@@ -52,61 +30,14 @@ struct conn_info {
     int is_master_link;   // replica process: this is the connection to the master (receive side)
                           // not the same as repl: repl != NULL marks, on the master, a connection to a replica (send side)
 
-    int  rlen;                   // bytes in rbuf not handled yet
-    char rbuf[KVS_RBUF_MAX + 1]; // +1 for the '\0' terminator
-
-    struct send_buf  reply;   // reply.data points at wbuffer, cap = 0
-    struct send_buf *sending; // the buffer the send in flight belongs to
-    char             wbuffer[KVS_RESPONSE_MAX];
+    struct kvs_buf  in;      // received, not handled yet
+    struct kvs_buf  reply;   // replies to send
+    struct kvs_buf *sending; // the buffer the send in flight belongs to
 
     struct repl_link *repl; // malloc'ed on SYNC, freed in conn_close
 };
 
 struct conn_info conn_list[MAX_CONN] = {0};
-
-// ---- send_buf ----
-
-static int send_buf_pending(const struct send_buf *b) {
-    return b->len - b->off;
-}
-
-// append to a heap send_buf, growing it as needed. 0 ok, -1 on error.
-// NOTE: realloc may move data, so never append while a send from this buffer is in flight
-// (stage 2 must queue writes elsewhere in that case).
-static int send_buf_append(struct send_buf *b, const char *data, int len) {
-    if (b->data != NULL && b->cap == 0) {
-        return -1; // fixed array, cannot grow
-    }
-
-    if (b->off == b->len) {
-        b->off = b->len = 0; // everything sent: reuse from the start
-    }
-
-    if (b->len + len > b->cap) {
-        int cap = b->cap > 0 ? b->cap : 4096;
-        while (cap < b->len + len) {
-            cap *= 2;
-        }
-        char *p = realloc(b->data, cap);
-        if (p == NULL) {
-            return -1;
-        }
-        b->data = p;
-        b->cap  = cap;
-    }
-
-    memcpy(b->data + b->len, data, len);
-    b->len += len;
-    return 0;
-}
-
-static void send_buf_free(struct send_buf *b) {
-    if (b->cap > 0) {
-        free(b->data);
-    }
-    b->data = NULL;
-    b->len = b->off = b->cap = 0;
-}
 
 // ---- io_uring requests ----
 
@@ -140,8 +71,13 @@ int p_init_server(const char *host_ip, unsigned short port) {
     return sockfd;
 }
 
-// receive into the free space after the bytes already kept in rbuf
+// receive into the free space after the bytes already kept in `in` (at least KVS_RBUF_CHUNK)
 static int set_event_recv(struct io_uring *ring, struct conn_info *conn) {
+
+    char *space = kvs_buf_space(&conn->in, KVS_RBUF_CHUNK);
+    if (space == NULL) {
+        return -1; // out of memory
+    }
 
     struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
     if (sqe == NULL) {
@@ -150,14 +86,14 @@ static int set_event_recv(struct io_uring *ring, struct conn_info *conn) {
 
     conn->event = EVENT_READ;
 
-    io_uring_prep_recv(sqe, conn->fd, conn->rbuf + conn->rlen, KVS_RBUF_MAX - conn->rlen, 0);
+    io_uring_prep_recv(sqe, conn->fd, space, conn->in.cap - conn->in.len, 0);
     io_uring_sqe_set_data(sqe, conn);
 
     return 0;
 }
 
 // send the part of b that has not been sent yet
-static int set_event_send(struct io_uring *ring, struct conn_info *conn, struct send_buf *b) {
+static int set_event_send(struct io_uring *ring, struct conn_info *conn, struct kvs_buf *b) {
 
     struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
     if (sqe == NULL) {
@@ -167,7 +103,7 @@ static int set_event_send(struct io_uring *ring, struct conn_info *conn, struct 
     conn->event   = EVENT_WRITE;
     conn->sending = b;
 
-    io_uring_prep_send(sqe, conn->fd, b->data + b->off, send_buf_pending(b), MSG_NOSIGNAL);
+    io_uring_prep_send(sqe, conn->fd, b->data + b->off, kvs_buf_pending(b), MSG_NOSIGNAL);
     io_uring_sqe_set_data(sqe, conn);
 
     return 0;
@@ -194,15 +130,13 @@ int set_event_accept(struct io_uring *ring, int sockfd, struct sockaddr *addr, s
 
 // ---- connections ----
 
+// conn_list is static (zeroed), so freeing the buffers here is always safe
 static void conn_reset(struct conn_info *conn, int fd) {
     conn->fd               = fd;
-    conn->rlen             = 0;
     conn->close_after_send = 0;
     conn->is_master_link   = 0;
-    conn->reply.data       = conn->wbuffer;
-    conn->reply.len        = 0;
-    conn->reply.off        = 0;
-    conn->reply.cap        = 0;
+    kvs_buf_free(&conn->in);
+    kvs_buf_free(&conn->reply);
     conn->sending          = NULL;
     conn->repl             = NULL;
 }
@@ -214,71 +148,78 @@ static void conn_close(struct conn_info *conn) {
 }
 
 // what to send next: replies first, then the replication stream
-static struct send_buf *conn_next_send(struct conn_info *conn) {
-    if (send_buf_pending(&conn->reply) > 0) {
+static struct kvs_buf *conn_next_send(struct conn_info *conn) {
+    if (kvs_buf_pending(&conn->reply) > 0) {
         return &conn->reply;
     }
-    if (conn->repl != NULL && send_buf_pending(&conn->repl->out) > 0) {
+    if (conn->repl != NULL && kvs_buf_pending(&conn->repl->out) > 0) {
         return &conn->repl->out;
     }
     return NULL;
 }
 
-// run the complete lines in rbuf, then either send what is pending or wait for more data
+// wait for more bytes; closes the connection if the recv cannot be queued
+static void conn_recv(struct io_uring *ring, struct conn_info *conn) {
+    // give back the memory of buffers a big value made large, once they are empty
+    kvs_buf_shrink(&conn->in, KVS_BUF_IDLE_MAX);
+    kvs_buf_shrink(&conn->reply, KVS_BUF_IDLE_MAX);
+    if (set_event_recv(ring, conn) != 0) {
+        printf("fd %d: cannot queue a recv, closing it\n", conn->fd);
+        conn_close(conn);
+    }
+}
+
+// run the complete commands in `in`, then either send what is pending or wait for more data
 static void process_conn(struct io_uring *ring, struct conn_info *conn) {
 
     if (conn->repl != NULL) {
         // a replica only receives from us: whatever it sends is ignored, the recv
         // is only there to notice when it disconnects
-        conn->rlen = 0;
-        struct send_buf *b = conn_next_send(conn);
+        kvs_buf_clear(&conn->in);
+        struct kvs_buf *b = conn_next_send(conn);
         if (b != NULL) {
             set_event_send(ring, conn, b);
         } else {
-            set_event_recv(ring, conn);
+            conn_recv(ring, conn);
         }
         return;
     }
 
-    conn->rbuf[conn->rlen] = '\0';
+    g_cur_fd          = conn->fd;
+    g_cur_from_master = conn->is_master_link;
 
-    g_cur_fd = conn->fd;
-
-    int consumed = 0;
-    int n        = kvs_handler(conn->rbuf, conn->rlen, conn->wbuffer, &consumed);
-    if (n < 0) {
+    size_t consumed = 0;
+    int    ret      = kvs_handler(kvs_buf_start(&conn->in), kvs_buf_pending(&conn->in), &conn->reply,
+                                  &consumed);
+    g_cur_from_master = 0;
+    if (ret < 0) {
         conn_close(conn);
         return;
     }
-
-    // keep the unhandled bytes (a partial line, or lines waiting for response space)
-    if (consumed > 0) {
-        memmove(conn->rbuf, conn->rbuf + consumed, conn->rlen - consumed);
-        conn->rlen -= consumed;
+    kvs_buf_consume(&conn->in, consumed); // keep the rest (an incomplete command)
+    if (ret == 1) {
+        conn->close_after_send = 1; // e.g. a protocol error: send the error, then close
+    }
+    if (conn->is_master_link) {
+        kvs_buf_clear(&conn->reply); // the master does not wait for replies
     }
 
-    if (n > 0) {
-        conn->reply.len = n;
-        conn->reply.off = 0;
-    }
-
-    // after this send completes, process_conn runs again for any lines left in rbuf
-    struct send_buf *b = conn_next_send(conn);
+    // after this send completes, process_conn runs again for any commands left in `in`
+    struct kvs_buf *b = conn_next_send(conn);
     if (b != NULL) {
         set_event_send(ring, conn, b);
         return;
     }
-
-    if (conn->rlen == KVS_RBUF_MAX) {
-        // buffer full and still no '\n': the line is too long to ever run
-        conn->reply.len        = snprintf(conn->wbuffer, KVS_RESPONSE_MAX, "ERROR\r\n");
-        conn->reply.off        = 0;
-        conn->close_after_send = 1;
-        set_event_send(ring, conn, &conn->reply);
+    if (conn->close_after_send) {
+        conn_close(conn);
+        return;
+    }
+    if (consumed > 0 && kvs_buf_pending(&conn->in) > 0) {
+        process_conn(ring, conn); // more complete commands may be waiting (master link: no replies)
         return;
     }
 
-    set_event_recv(ring, conn);
+    conn_recv(ring, conn);
 }
 
 // ---- used by the replication module ----
@@ -300,21 +241,21 @@ void net_repl_detach(int fd) {
     if (fd < 0 || fd >= MAX_CONN || conn_list[fd].repl == NULL) {
         return;
     }
-    send_buf_free(&conn_list[fd].repl->out);
+    kvs_buf_free(&conn_list[fd].repl->out);
     free(conn_list[fd].repl);
     conn_list[fd].repl = NULL;
 }
 
-int net_repl_append(int fd, const char *data, int len) {
-    if (fd < 0 || fd >= MAX_CONN || conn_list[fd].repl == NULL || data == NULL || len < 0) {
+int net_repl_append(int fd, const char *data, size_t len) {
+    if (fd < 0 || fd >= MAX_CONN || conn_list[fd].repl == NULL || data == NULL) {
         return -1;
     }
-    return send_buf_append(&conn_list[fd].repl->out, data, len);
+    return kvs_buf_append(&conn_list[fd].repl->out, data, len);
 }
 
 // incremental replication is reactor only: appending here while a send of out is in
 // flight would realloc the buffer under io_uring. Full sync still works.
-int net_repl_broadcast(const char *data, int len) {
+int net_repl_broadcast(const char *data, size_t len) {
     (void)data;
     (void)len;
 
@@ -353,7 +294,7 @@ int proactor_start(const char *host_ip, unsigned short port, msg_handler handler
         // replica: the full sync is done, keep the connection to the master open
         conn_reset(&conn_list[master_fd], master_fd);
         conn_list[master_fd].is_master_link = 1;
-        set_event_recv(&ring, &conn_list[master_fd]);
+        conn_recv(&ring, &conn_list[master_fd]);
     }
 
     while (1) {
@@ -389,7 +330,7 @@ int proactor_start(const char *host_ip, unsigned short port, msg_handler handler
                 }
 
                 conn_reset(&conn_list[connfd], connfd); // drop anything left by a previous fd
-                set_event_recv(&ring, &conn_list[connfd]);
+                conn_recv(&ring, &conn_list[connfd]);
 
             } else if (info->event == EVENT_READ) {
 
@@ -401,7 +342,7 @@ int proactor_start(const char *host_ip, unsigned short port, msg_handler handler
                     continue;
                 }
 
-                info->rlen += ret;
+                kvs_buf_commit(&info->in, (size_t)ret);
                 process_conn(&ring, info);
 
             } else if (info->event == EVENT_WRITE) {
@@ -412,21 +353,20 @@ int proactor_start(const char *host_ip, unsigned short port, msg_handler handler
                     continue;
                 }
 
-                struct send_buf *b = info->sending;
-                b->off += ret;
-                if (send_buf_pending(b) > 0) {
+                struct kvs_buf *b = info->sending;
+                kvs_buf_consume(b, (size_t)ret); // all sent: starts over, keeping its capacity
+                if (kvs_buf_pending(b) > 0) {
                     set_event_send(&ring, info, b); // partial send: send the rest
                     continue;
                 }
-                b->len = b->off = 0; // all sent; a heap buffer keeps its capacity for reuse
 
-                struct send_buf *next = conn_next_send(info);
+                struct kvs_buf *next = conn_next_send(info);
                 if (next != NULL) {
                     set_event_send(&ring, info, next);
                 } else if (info->close_after_send) {
                     conn_close(info);
                 } else {
-                    process_conn(&ring, info); // run lines that were waiting, or recv
+                    process_conn(&ring, info); // run commands that were waiting, or recv
                 }
             }
         }

@@ -32,10 +32,11 @@ static int write_bytes(snapshot_ctx_t *ctx, const void *data, size_t len) {
     return 0;
 }
 
-static int snapshot_write_cb(const char *key, const char *value, void *ctx) {
+// key / value are binary safe: their lengths come from the engine, never from strlen
+static int snapshot_write_cb(const char *key, size_t klen, const char *value, size_t vlen, void *ctx) {
     snapshot_ctx_t *ss_ctx = ctx;
-    uint32_t k_len = strlen(key);
-    uint32_t v_len = strlen(value);
+    uint32_t k_len = (uint32_t)klen;
+    uint32_t v_len = (uint32_t)vlen;
 
     if (write_bytes(ss_ctx, &ss_ctx->engine, sizeof(ss_ctx->engine)) < 0 ||
         write_bytes(ss_ctx, &k_len, sizeof(k_len)) < 0 ||
@@ -53,16 +54,15 @@ static int snapshot_write_cb(const char *key, const char *value, void *ctx) {
 
 
 
-static char *read_string(FILE *fp, uint32_t *crc) {
+// read one [len u32][bytes] field; its length goes to *len_out (the bytes may hold '\0').
+// The returned buffer (malloc'ed, '\0' after the bytes) is the caller's to free; NULL on error.
+static char *read_string(FILE *fp, uint32_t *len_out, uint32_t *crc) {
     uint32_t len;
     if (read_exact(fp, &len, sizeof(len)) < 0) {
         return NULL;
     }
 
-    if (len > KVS_SNAPSHOT_MAX_LEN) {
-        return NULL;
-    }
-
+    // no size check: the file is trusted (a bad length is a corrupt file)
     *crc = crc32_update(*crc, &len, sizeof(len));
 
     char *s = malloc(len + 1);
@@ -77,7 +77,8 @@ static char *read_string(FILE *fp, uint32_t *crc) {
 
     *crc = crc32_update(*crc, s, len);
     s[len] = '\0';
-    return s; 
+    *len_out = len;
+    return s;
 }
 
 static int snapshot_save_fail(FILE *fp, const char *tmp) {
@@ -228,18 +229,19 @@ int kvs_snapshot_load(const char *path) {
         }
         crc = crc32_update(crc, &engine, sizeof(engine));
 
-        char *key = read_string(fp, &crc);
+        uint32_t klen, vlen;
+        char    *key = read_string(fp, &klen, &crc);
         if (key == NULL) {
             return snapshot_load_fail(fp, "bad key");
         }
 
-        char  *value = read_string(fp, &crc);
+        char  *value = read_string(fp, &vlen, &crc);
         if (value == NULL) {
             free(key);
             return snapshot_load_fail(fp, "bad value");
         }
 
-        int ret = kvs_engine_set(engine, key, value);
+        int ret = kvs_engine_set(engine, key, klen, value, vlen);
         free(key);
         free(value);
 

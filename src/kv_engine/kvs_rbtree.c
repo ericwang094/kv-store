@@ -10,17 +10,9 @@
  * Every leaf and root->parent point at inst->nil, so the fix-up code never
  * has to check for NULL. nil is always BLACK.
  *
- * Keys are compared with strcmp, so traversal visits keys in sorted order.
+ * Keys are compared with kvs_key_cmp (bytes, then length), so traversal visits keys in
+ * sorted order.
  */
-
-static char *_dup_string(mempool_t *m, const char *str) {
-    size_t len  = strlen(str);
-    char  *copy = kvs_malloc(m, len + 1);
-    if (copy == NULL)
-        return NULL;
-    memcpy(copy, str, len + 1); // includes the trailing '\0'
-    return copy;
-}
 
 static void _free_node(mempool_t *m, rbtree_node *node) {
     kvs_free(m, node->key);
@@ -28,23 +20,27 @@ static void _free_node(mempool_t *m, rbtree_node *node) {
     kvs_free(m, node);
 }
 
-static rbtree_node *_create_node(kvs_rbtree_t *T, char *key, char *value) {
+static rbtree_node *_create_node(kvs_rbtree_t *T, const char *key, size_t klen, const char *value,
+                                 size_t vlen) {
     rbtree_node *node = (rbtree_node *)kvs_malloc(T->pool, sizeof(rbtree_node));
     if (!node)
         return NULL;
 
-    node->key = _dup_string(T->pool, key);
+    node->key = kvs_memdup(T->pool, key, klen);
     if (node->key == NULL) {
         kvs_free(T->pool, node);
         return NULL;
     }
 
-    node->value = _dup_string(T->pool, value);
+    node->value = kvs_memdup(T->pool, value, vlen);
     if (node->value == NULL) {
         kvs_free(T->pool, node->key);
         kvs_free(T->pool, node);
         return NULL;
     }
+
+    node->klen = klen;
+    node->vlen = vlen;
 
     node->color  = RED;
     node->left   = T->nil;
@@ -53,10 +49,10 @@ static rbtree_node *_create_node(kvs_rbtree_t *T, char *key, char *value) {
     return node;
 }
 
-static rbtree_node *_search(kvs_rbtree_t *T, const char *key) {
+static rbtree_node *_search(kvs_rbtree_t *T, const char *key, size_t klen) {
     rbtree_node *node = T->root;
     while (node != T->nil) {
-        int cmp = strcmp(key, node->key);
+        int cmp = kvs_key_cmp(key, klen, node->key, node->klen);
         if (cmp < 0)
             node = node->left;
         else if (cmp > 0)
@@ -272,7 +268,7 @@ static int _traversal(kvs_rbtree_t *T, rbtree_node *node, kvs_traversal_cb cb, v
     if (ret != 0)
         return ret;
 
-    ret = cb(node->key, node->value, ctx);
+    ret = cb(node->key, node->klen, node->value, node->vlen, ctx);
     if (ret != 0)
         return ret;
 
@@ -318,7 +314,7 @@ void kvs_rbtree_destory(kvs_rbtree_t *inst) {
 }
 
 // return < 0 error, == 0 success, > 0 already exists
-int kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value) {
+int kvs_rbtree_set(kvs_rbtree_t *inst, const char *key, size_t klen, const char *value, size_t vlen) {
     if (!inst || !inst->nil || !key || !value)
         return -1;
 
@@ -328,7 +324,7 @@ int kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value) {
 
     while (x != inst->nil) {
         y   = x;
-        cmp = strcmp(key, x->key);
+        cmp = kvs_key_cmp(key, klen, x->key, x->klen);
         if (cmp < 0)
             x = x->left;
         else if (cmp > 0)
@@ -337,7 +333,7 @@ int kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value) {
             return 1; // exist
     }
 
-    rbtree_node *z = _create_node(inst, key, value);
+    rbtree_node *z = _create_node(inst, key, klen, value, vlen);
     if (z == NULL)
         return -2;
 
@@ -355,23 +351,26 @@ int kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value) {
     return 0;
 }
 
-char *kvs_rbtree_get(kvs_rbtree_t *inst, char *key) {
+// the stored value (its length in *vlen, if vlen is not NULL), NULL if not stored
+const char *kvs_rbtree_get(kvs_rbtree_t *inst, const char *key, size_t klen, size_t *vlen) {
     if (!inst || !inst->nil || !key)
         return NULL;
 
-    rbtree_node *node = _search(inst, key);
+    rbtree_node *node = _search(inst, key, klen);
     if (node == inst->nil)
         return NULL;
 
+    if (vlen)
+        *vlen = node->vlen;
     return node->value;
 }
 
 // return < 0 error, == 0 success, > 0 not exist
-int kvs_rbtree_del(kvs_rbtree_t *inst, char *key) {
+int kvs_rbtree_del(kvs_rbtree_t *inst, const char *key, size_t klen) {
     if (!inst || !inst->nil || !key)
         return -1;
 
-    rbtree_node *node = _search(inst, key);
+    rbtree_node *node = _search(inst, key, klen);
     if (node == inst->nil)
         return 1;
 
@@ -383,32 +382,29 @@ int kvs_rbtree_del(kvs_rbtree_t *inst, char *key) {
 }
 
 // return < 0 error, == 0 success, > 0 not exist
-int kvs_rbtree_mod(kvs_rbtree_t *inst, char *key, char *value) {
+int kvs_rbtree_mod(kvs_rbtree_t *inst, const char *key, size_t klen, const char *value, size_t vlen) {
     if (!inst || !inst->nil || !key || !value)
         return -1;
 
-    rbtree_node *node = _search(inst, key);
+    rbtree_node *node = _search(inst, key, klen);
     if (node == inst->nil)
         return 1;
 
     // allocate the new value first: on failure the old value is still valid
-    char *kvalue = _dup_string(inst->pool, value);
+    char *kvalue = kvs_memdup(inst->pool, value, vlen);
     if (kvalue == NULL)
         return -2;
 
     kvs_free(inst->pool, node->value);
     node->value = kvalue;
+    node->vlen  = vlen;
 
     return 0;
 }
 
 // return 0 exist, 1 not exist
-int kvs_rbtree_exist(kvs_rbtree_t *inst, char *key) {
-    char *value = kvs_rbtree_get(inst, key);
-    if (!value)
-        return 1;
-
-    return 0;
+int kvs_rbtree_exist(kvs_rbtree_t *inst, const char *key, size_t klen) {
+    return kvs_rbtree_get(inst, key, klen, NULL) != NULL ? 0 : 1;
 }
 
 int kvs_rbtree_count(kvs_rbtree_t *inst) { return inst ? inst->count : 0; }

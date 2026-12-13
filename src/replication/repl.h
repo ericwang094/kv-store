@@ -1,6 +1,8 @@
 #ifndef __REPL_H__
 #define __REPL_H__
 
+#include <stddef.h>
+
 // master side: the snapshot written for a SYNC (kept apart from dump.kvs).
 // replica side: where the received snapshot is stored before loading it.
 #define KVS_REPL_SNAPSHOT_PATH "repl.kvs"
@@ -19,11 +21,11 @@
 int kvs_repl_handle_sync(int fd);
 
 /**
- * master side: send a write that just changed an engine to every replica,
- * as the command line "<cmd> <key> [<value>]\r\n" (value NULL for DEL).
+ * master side: send a write that just changed an engine to every replica, as a RESP command
+ * (cmd, key[, value]); value NULL for DEL. key / value are binary safe (klen / vlen bytes).
  * cmd is the command that ran, e.g. "HSET" or "RBDEL": its prefix tells the replica the engine.
  */
-void kvs_repl_propagate(const char *cmd, const char *key, const char *value);
+void kvs_repl_propagate(const char *cmd, const char *key, size_t klen, const char *value, size_t vlen);
 
 /**
  * replica side, blocking, run at startup on empty engines:

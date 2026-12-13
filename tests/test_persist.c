@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -7,6 +8,9 @@
 #include "kv_engine/engine.h"
 #include "persistence/persist.h"
 #include "config/config.h"
+
+// most cases use plain C strings: S(x) passes one as (pointer, length) to the binary safe API
+#define S(x) (x), strlen(x)
 
 // a macro (not a variable) so PATH ".tmp" is joined at compile time
 #define PATH "out/test_dump.kvs"
@@ -58,9 +62,11 @@ static void clean_files(void) {
     rmdir(TMP); // test_save_failure_keeps_old_snapshot may leave a directory
 }
 
-static int count_cb(const char *key, const char *value, void *ctx) {
+static int count_cb(const char *key, size_t klen, const char *value, size_t vlen, void *ctx) {
     (void)key;
+    (void)klen;
     (void)value;
+    (void)vlen;
     (*(int *)ctx)++;
     return 0;
 }
@@ -75,7 +81,7 @@ static int store_count(void) {
 }
 
 static void expect_in(int eng, const char *key, const char *value) {
-    char *got = kvs_engine_get(eng, (char *)key);
+    const char *got = kvs_engine_get(eng, S(key), NULL);
     assert(got != NULL);
     assert(strcmp(got, value) == 0);
 }
@@ -121,8 +127,8 @@ static void append_file(const void *data, size_t len) {
 static void make_two_key_snapshot(void) {
     clean_files();
     setup();
-    assert(kvs_engine_set(H, "name", "eric") == 0);
-    assert(kvs_engine_set(H, "age", "18") == 0);
+    assert(kvs_engine_set(H, S("name"), S("eric")) == 0);
+    assert(kvs_engine_set(H, S("age"), S("18")) == 0);
     assert(kvs_snapshot_save(PATH) == 0);
     assert(file_size(PATH) == TWO_KEYS_SIZE);
     restart();
@@ -135,7 +141,7 @@ static void test_save_byte_layout(void) {
     // The crc is the standard CRC32 (python: zlib.crc32) of bytes 9..20.
     clean_files();
     setup();
-    assert(kvs_engine_set(H, "k", "v") == 0);
+    assert(kvs_engine_set(H, S("k"), S("v")) == 0);
     assert(kvs_snapshot_save(PATH) == 0);
 
     const unsigned char expected[] = {
@@ -165,8 +171,8 @@ static void test_save_leaves_no_tmp(void) {
 static void test_save_overwrites_previous(void) {
     make_two_key_snapshot();
     assert(kvs_snapshot_load(PATH) == 0);
-    assert(kvs_engine_set(H, "city", "sh") == 0);
-    assert(kvs_engine_del(H, "age") == 0);
+    assert(kvs_engine_set(H, S("city"), S("sh")) == 0);
+    assert(kvs_engine_del(H, S("age")) == 0);
     assert(kvs_snapshot_save(PATH) == 0); // second save replaces the first
     assert(!file_exists(TMP));
 
@@ -175,7 +181,7 @@ static void test_save_overwrites_previous(void) {
     assert(store_count() == 2);
     expect("name", "eric");
     expect("city", "sh");
-    assert(kvs_engine_get(H, "age") == NULL);
+    assert(kvs_engine_get(H, S("age"), NULL) == NULL);
     teardown();
 }
 
@@ -187,7 +193,7 @@ static void test_save_failure_keeps_old_snapshot(void) {
 
     // a directory named like the tmp file makes fopen(tmp, "wb") fail
     assert(mkdir(TMP, 0755) == 0);
-    assert(kvs_engine_set(H, "new", "data") == 0);
+    assert(kvs_engine_set(H, S("new"), S("data")) == 0);
     assert(kvs_snapshot_save(PATH) < 0);
     rmdir(TMP);
 
@@ -197,7 +203,7 @@ static void test_save_failure_keeps_old_snapshot(void) {
     restart();
     assert(kvs_snapshot_load(PATH) == 0);
     assert(store_count() == 2);
-    assert(kvs_engine_get(H, "new") == NULL);
+    assert(kvs_engine_get(H, S("new"), NULL) == NULL);
     teardown();
 }
 
@@ -210,11 +216,11 @@ static void test_roundtrip_many_keys(void) {
     for (int i = 0; i < 200; i++) {
         sprintf(key, "k%d", i);
         sprintf(value, "v%d", i);
-        assert(kvs_engine_set(H, key, value) == 0);
+        assert(kvs_engine_set(H, S(key), S(value)) == 0);
     }
-    assert(kvs_engine_del(H, "k0") == 0);
-    assert(kvs_engine_del(H, "k100") == 0);
-    assert(kvs_engine_mod(H, "k7", "changed") == 0);
+    assert(kvs_engine_del(H, S("k0")) == 0);
+    assert(kvs_engine_del(H, S("k100")) == 0);
+    assert(kvs_engine_mod(H, S("k7"), S("changed")) == 0);
     assert(kvs_snapshot_save(PATH) == 0);
 
     restart();
@@ -224,7 +230,7 @@ static void test_roundtrip_many_keys(void) {
     for (int i = 0; i < 200; i++) {
         sprintf(key, "k%d", i);
         if (i == 0 || i == 100) {
-            assert(kvs_engine_get(H, key) == NULL);
+            assert(kvs_engine_get(H, S(key), NULL) == NULL);
         } else if (i == 7) {
             expect(key, "changed");
         } else {
@@ -252,9 +258,9 @@ static void test_roundtrip_special_chars(void) {
     // Set through the engine directly, the text protocol can't send these.
     clean_files();
     setup();
-    assert(kvs_engine_set(H, "hello world", "a b\nc\r\nd") == 0);
-    assert(kvs_engine_set(H, "老师", "King") == 0);
-    assert(kvs_engine_set(H, "k", "") == 0); // empty value: vlen = 0
+    assert(kvs_engine_set(H, S("hello world"), S("a b\nc\r\nd")) == 0);
+    assert(kvs_engine_set(H, S("老师"), S("King")) == 0);
+    assert(kvs_engine_set(H, S("k"), S("")) == 0); // empty value: vlen = 0
     assert(kvs_snapshot_save(PATH) == 0);
 
     restart();
@@ -274,7 +280,7 @@ static void test_roundtrip_long_value(void) {
     static char big[5000];
     memset(big, 'x', sizeof(big) - 1);
     big[sizeof(big) - 1] = '\0';
-    assert(kvs_engine_set(H, "big", big) == 0);
+    assert(kvs_engine_set(H, S("big"), S(big)) == 0);
     assert(kvs_snapshot_save(PATH) == 0);
 
     restart();
@@ -366,7 +372,7 @@ static void test_load_corrupt_files(void) {
 
     make_two_key_snapshot();
     patch_file(OFF_FIRST_KLEN, "\xff\xff\xff\x7f", 4); // klen ~ 2GB
-    expect_load_fails("klen over max length");
+    expect_load_fails("klen past the end of the file"); // no size limit: the read comes up short
 
     make_two_key_snapshot();
     assert(truncate(PATH, TWO_KEYS_SIZE - 1) == 0);
@@ -398,9 +404,9 @@ static void test_roundtrip_all_engines(void) {
     char value[16];
     for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
         sprintf(value, "v%d", eng);
-        assert(kvs_engine_set(eng, "k", value) == 0);
+        assert(kvs_engine_set(eng, S("k"), S(value)) == 0);
     }
-    assert(kvs_engine_set(KVS_ENGINE_RBTREE, "only-rb", "x") == 0);
+    assert(kvs_engine_set(KVS_ENGINE_RBTREE, S("only-rb"), S("x")) == 0);
     assert(kvs_snapshot_save(PATH) == 0);
 
     restart();
@@ -411,7 +417,118 @@ static void test_roundtrip_all_engines(void) {
         expect_in(eng, "k", value);
     }
     expect_in(KVS_ENGINE_RBTREE, "only-rb", "x");
-    assert(kvs_engine_get(KVS_ENGINE_HASH, "only-rb") == NULL); // key spaces are separate
+    assert(kvs_engine_get(KVS_ENGINE_HASH, S("only-rb"), NULL) == NULL); // key spaces are separate
+    teardown();
+}
+
+/* ---------- binary safe ---------- */
+
+// keys that strcmp / strlen would mix up: '\0' inside, and one key the start of another
+static const struct {
+    const char *data;
+    size_t      len;
+} bin_keys[] = {
+    {"a", 1}, {"a\0", 2}, {"a\0b", 3}, {"a\0c", 3}, {"\r\n \0", 4}, {"", 0},
+};
+#define BIN_KEYS ((int)(sizeof(bin_keys) / sizeof(bin_keys[0])))
+
+// value i: its key's bytes, then "\0=\r\n" and i (so every value differs and holds '\0')
+static size_t bin_value(int i, char *buf) {
+    memcpy(buf, bin_keys[i].data, bin_keys[i].len);
+    memcpy(buf + bin_keys[i].len, "\0=\r\n", 4);
+    buf[bin_keys[i].len + 4] = (char)('0' + i);
+    return bin_keys[i].len + 5;
+}
+
+static void fill_binary(int eng) {
+    char value[32];
+    for (int i = 0; i < BIN_KEYS; i++) {
+        size_t vlen = bin_value(i, value);
+        assert(kvs_engine_set(eng, bin_keys[i].data, bin_keys[i].len, value, vlen) == 0);
+    }
+}
+
+static void expect_binary(int eng) {
+    char value[32];
+    for (int i = 0; i < BIN_KEYS; i++) {
+        size_t      want = bin_value(i, value), got_len = 0;
+        const char *got  = kvs_engine_get(eng, bin_keys[i].data, bin_keys[i].len, &got_len);
+        assert(got != NULL && got_len == want && memcmp(got, value, want) == 0);
+    }
+    assert(kvs_engine_get(eng, "a\0d", 3, NULL) == NULL);
+}
+
+// a 2 MB value of every byte value: bigger than the 1 MB the loaders used to refuse
+static char *make_big(size_t len) {
+    char *big = malloc(len);
+    assert(big != NULL);
+    for (size_t i = 0; i < len; i++) {
+        big[i] = (char)(i * 7);
+    }
+    return big;
+}
+#define BIG_LEN (2u << 20)
+
+static void test_binary_all_engines(void) {
+    // every engine keeps "a", "a\0", "a\0b", ... apart, and they survive a snapshot
+    clean_files();
+    setup();
+    for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
+        fill_binary(eng);
+        assert(kvs_engine_set(eng, "a\0b", 3, "x", 1) == 1); // already exists
+        expect_binary(eng);
+        assert(kvs_engine_del(eng, "a\0", 2) == 0);       // only that key goes
+        assert(kvs_engine_exist(eng, "a\0", 2) == 1);
+        assert(kvs_engine_exist(eng, "a\0b", 3) == 0);
+        assert(kvs_engine_set(eng, "a\0", 2, "a\0\0=\r\n1", 7) == 0); // back as before
+    }
+    char *big = make_big(BIG_LEN);
+    assert(kvs_engine_set(H, "big\0", 4, big, BIG_LEN) == 0);
+    assert(kvs_snapshot_save(PATH) == 0);
+
+    restart();
+    assert(kvs_snapshot_load(PATH) == 0);
+    for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
+        expect_binary(eng);
+    }
+    size_t      got_len = 0;
+    const char *got     = kvs_engine_get(H, "big\0", 4, &got_len);
+    assert(got != NULL && got_len == BIG_LEN && memcmp(got, big, BIG_LEN) == 0);
+    free(big);
+    teardown();
+}
+
+static void test_aof_binary(void) {
+    clean_files();
+    setup();
+    assert(kvs_aof_open(AOF_PATH) == 0);
+    char value[32];
+    for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
+        for (int i = 0; i < BIN_KEYS; i++) {
+            size_t vlen = bin_value(i, value);
+            assert(kvs_aof_append(eng, KVS_AOF_OP_SET, bin_keys[i].data, bin_keys[i].len, value, vlen) == 0);
+        }
+    }
+    char *big = make_big(BIG_LEN);
+    assert(kvs_aof_append(H, KVS_AOF_OP_SET, "big\0", 4, big, BIG_LEN) == 0);
+    assert(kvs_aof_append(H, KVS_AOF_OP_MOD, "a\0b", 3, "a\0b\0=\r\n2", 8) == 0);
+    assert(kvs_aof_append(H, KVS_AOF_OP_DEL, "", 0, NULL, 0) == 0); // the empty key
+    kvs_aof_close();
+
+    restart();
+    assert(kvs_aof_load(AOF_PATH) == 0);
+    for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
+        if (eng != H) {
+            expect_binary(eng);
+        }
+    }
+    size_t      got_len = 0;
+    const char *got     = kvs_engine_get(H, "a\0b", 3, &got_len);
+    assert(got != NULL && got_len == 8 && memcmp(got, "a\0b\0=\r\n2", 8) == 0);
+    assert(kvs_engine_exist(H, "", 0) == 1);
+    got = kvs_engine_get(H, "big\0", 4, &got_len);
+    assert(got != NULL && got_len == BIG_LEN && memcmp(got, big, BIG_LEN) == 0);
+    free(big);
     teardown();
 }
 
@@ -421,12 +538,12 @@ static void test_aof_replay_all_engines(void) {
     clean_files();
     setup();
     assert(kvs_aof_open(AOF_PATH) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_ARRAY, KVS_AOF_OP_SET, "k", "a") == 0);
-    assert(kvs_aof_append(KVS_ENGINE_HASH, KVS_AOF_OP_SET, "k", "h") == 0);
-    assert(kvs_aof_append(KVS_ENGINE_RBTREE, KVS_AOF_OP_SET, "k", "r") == 0);
-    assert(kvs_aof_append(KVS_ENGINE_SKIPLIST, KVS_AOF_OP_SET, "k", "s") == 0);
-    assert(kvs_aof_append(KVS_ENGINE_RBTREE, KVS_AOF_OP_MOD, "k", "r2") == 0);
-    assert(kvs_aof_append(KVS_ENGINE_SKIPLIST, KVS_AOF_OP_DEL, "k", NULL) == 0);
+    assert(kvs_aof_append(KVS_ENGINE_ARRAY, KVS_AOF_OP_SET, S("k"), S("a")) == 0);
+    assert(kvs_aof_append(KVS_ENGINE_HASH, KVS_AOF_OP_SET, S("k"), S("h")) == 0);
+    assert(kvs_aof_append(KVS_ENGINE_RBTREE, KVS_AOF_OP_SET, S("k"), S("r")) == 0);
+    assert(kvs_aof_append(KVS_ENGINE_SKIPLIST, KVS_AOF_OP_SET, S("k"), S("s")) == 0);
+    assert(kvs_aof_append(KVS_ENGINE_RBTREE, KVS_AOF_OP_MOD, S("k"), S("r2")) == 0);
+    assert(kvs_aof_append(KVS_ENGINE_SKIPLIST, KVS_AOF_OP_DEL, S("k"), NULL, 0) == 0);
     kvs_aof_close();
 
     restart();
@@ -435,7 +552,7 @@ static void test_aof_replay_all_engines(void) {
     expect_in(KVS_ENGINE_ARRAY, "k", "a");
     expect_in(KVS_ENGINE_HASH, "k", "h");
     expect_in(KVS_ENGINE_RBTREE, "k", "r2");
-    assert(kvs_engine_get(KVS_ENGINE_SKIPLIST, "k") == NULL);
+    assert(kvs_engine_get(KVS_ENGINE_SKIPLIST, S("k"), NULL) == NULL);
     teardown();
 }
 
@@ -464,7 +581,7 @@ static void test_aof_load_refuses_bad_files(void) {
     clean_files();
     setup();
     assert(kvs_aof_open(AOF_PATH) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_HASH, KVS_AOF_OP_SET, "k", "v") == 0);
+    assert(kvs_aof_append(KVS_ENGINE_HASH, KVS_AOF_OP_SET, S("k"), S("v")) == 0);
     kvs_aof_close();
     FILE *fp = fopen(AOF_PATH, "r+b");
     assert(fp != NULL);
@@ -493,6 +610,8 @@ int main(void) {
     test_roundtrip_all_engines();
     test_aof_replay_all_engines();
     test_aof_load_refuses_bad_files();
+    test_binary_all_engines();
+    test_aof_binary();
     clean_files();
     printf("all persist tests passed\n");
     return 0;

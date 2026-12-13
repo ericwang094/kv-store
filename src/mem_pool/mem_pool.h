@@ -22,4 +22,8 @@ int memp_free(mempool_t *m, void *ptr);
 void *kvs_malloc(mempool_t *m, size_t size);
 void  kvs_free(mempool_t *m, void *ptr);
 
+// copy len bytes (any bytes, '\0' included) with kvs_malloc, plus a '\0' after them so the
+// copy is easy to print while debugging. NULL if out of memory.
+char *kvs_memdup(mempool_t *m, const char *data, size_t len);
+
 #endif

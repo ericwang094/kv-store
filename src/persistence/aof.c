@@ -27,10 +27,12 @@ typedef enum {
 } aof_read_status_t;
 
 typedef struct {
-    uint8_t op;
-    uint8_t engine;
-    char *key;
-    char *value;
+    uint8_t  op;
+    uint8_t  engine;
+    char    *key;   // malloc'ed, '\0' after the bytes; may hold '\0' itself, use klen
+    uint32_t klen;
+    char    *value;
+    uint32_t vlen;
 } aof_record_t;
 
 static int g_aof_fd = -1;  // -1 means no AOF file, append nothing
@@ -84,7 +86,8 @@ int kvs_aof_open(const char *path) {
     return 0;
 }
 
-int kvs_aof_append(uint8_t engine, uint8_t op, const char *key, const char *value) {
+int kvs_aof_append(uint8_t engine, uint8_t op, const char *key, size_t key_len, const char *value,
+                   size_t value_len) {
     if (g_aof_fd < 0) {
         return 0;
     }
@@ -94,12 +97,14 @@ int kvs_aof_append(uint8_t engine, uint8_t op, const char *key, const char *valu
     }
 
     if (value == NULL) {
-        value = "";  // DEL vlen=0
+        value     = "";  // DEL vlen=0
+        value_len = 0;
     }
 
-    uint32_t klen = strlen(key);
-    uint32_t vlen = strlen(value);
-    size_t need = 1 + 1 + 4 + klen + 4 + vlen + 4;
+    // binary safe: the lengths come from the caller, never from strlen
+    uint32_t klen = (uint32_t)key_len;
+    uint32_t vlen = (uint32_t)value_len;
+    size_t need = 1 + 1 + 4 + (size_t)klen + 4 + (size_t)vlen + 4;
 
     unsigned char stack_buf[512];
     unsigned char *buf = need <= sizeof(stack_buf) ? stack_buf : malloc(need);  // only malloc if the buffer size is greater than needed size
@@ -185,14 +190,12 @@ static aof_read_status_t short_read_status(FILE *fp) {
     return ferror(fp) ? AOF_READ_ERROR : AOF_READ_TORN;
 }
 
-static aof_read_status_t read_field(FILE *fp, char **out, uint32_t *crc) {
+// one [len u32][bytes] field into *out (malloc'ed, '\0' after the bytes) and its length into *len_out.
+// No size check: the file is trusted (a bad length is a corrupt file)
+static aof_read_status_t read_field(FILE *fp, char **out, uint32_t *len_out, uint32_t *crc) {
     uint32_t len;
     if (read_exact(fp, &len, sizeof(len)) < 0) {
         return short_read_status(fp);
-    }
-
-    if (len > KVS_SNAPSHOT_MAX_LEN) {
-        return AOF_READ_CORRUPT;
     }
 
     *crc = crc32_update(*crc, &len, sizeof(len));
@@ -209,7 +212,8 @@ static aof_read_status_t read_field(FILE *fp, char **out, uint32_t *crc) {
 
     *crc = crc32_update(*crc, s, len);
     s[len] = '\0';
-    *out = s;
+    *out     = s;
+    *len_out = len;
     return AOF_READ_OK;
 }
 
@@ -242,13 +246,13 @@ static aof_read_status_t aof_read_record(FILE *fp, aof_record_t *rec) {
     uint32_t crc = crc32_update(0, &rec->op, 1);
     crc = crc32_update(crc, &rec->engine, 1);
 
-    aof_read_status_t st = read_field(fp, &rec->key, &crc);
+    aof_read_status_t st = read_field(fp, &rec->key, &rec->klen, &crc);
     if (st != AOF_READ_OK) {
         aof_record_free(rec);
         return st;
     }
 
-    st = read_field(fp, &rec->value, &crc);
+    st = read_field(fp, &rec->value, &rec->vlen, &crc);
     if (st != AOF_READ_OK) {
         aof_record_free(rec);
         return st;
@@ -272,11 +276,11 @@ static aof_read_status_t aof_read_record(FILE *fp, aof_record_t *rec) {
 static int aof_apply(const aof_record_t *rec) {
     switch(rec->op) {
         case KVS_AOF_OP_SET:
-            return kvs_engine_set(rec->engine, rec->key, rec->value);
+            return kvs_engine_set(rec->engine, rec->key, rec->klen, rec->value, rec->vlen);
         case KVS_AOF_OP_MOD:
-            return kvs_engine_mod(rec->engine, rec->key, rec->value);
+            return kvs_engine_mod(rec->engine, rec->key, rec->klen, rec->value, rec->vlen);
         case KVS_AOF_OP_DEL:
-            return kvs_engine_del(rec->engine, rec->key);
+            return kvs_engine_del(rec->engine, rec->key, rec->klen);
     }
     return -1;
 }

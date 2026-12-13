@@ -13,7 +13,8 @@
  *   ./out/test_kvstore_write_read
  * One command at a time: send it, wait for its reply, then send the next.
  *
- * Needs a server with none of these keys (a fresh one): a SET of an existing key replies EXIST.
+ * Needs a server with none of these keys (a fresh one): a SET of an existing key replies
+ * "-ERR key exists".
  * The array engine holds at most block_count / 2 keys of its pool, so it needs at least
  * 100,000 pool blocks: "mempool-size 10m" + "mempool-block-size 32" (327,680 blocks) works,
  * the old 10m + 128 (81,920 blocks) does not.
@@ -68,18 +69,20 @@ static void write_entries(int connfd, const struct engine_case *c) {
         snprintf(msg, sizeof(msg), "%sSET %s%d %s%d\r\n", c->prefix, c->key_prefix, i,
                  c->val_prefix, i);
         snprintf(label, sizeof(label), "%s SET %s%d", c->name, c->key_prefix, i);
-        testcase(connfd, msg, "OK\r\n", label);
+        testcase(connfd, msg, "+OK\r\n", label);
     }
 }
 
 // GET entries 1..ENTRIES_PER_ENGINE of one engine and check each value matches its key.
 // testcase() exits with a message on the first mismatch.
 static void read_entries(int connfd, const struct engine_case *c) {
-    char msg[128], expect[64], label[64];
+    char msg[128], value[64], expect[80], label[64];
 
     for (int i = 1; i <= ENTRIES_PER_ENGINE; i++) {
         snprintf(msg, sizeof(msg), "%sGET %s%d\r\n", c->prefix, c->key_prefix, i);
-        snprintf(expect, sizeof(expect), "%s%d\r\n", c->val_prefix, i);
+        // the RESP reply of a GET: $<length>\r\n<value>\r\n
+        int vlen = snprintf(value, sizeof(value), "%s%d", c->val_prefix, i);
+        snprintf(expect, sizeof(expect), "$%d\r\n%s\r\n", vlen, value);
         snprintf(label, sizeof(label), "%s GET %s%d", c->name, c->key_prefix, i);
         testcase(connfd, msg, expect, label);
     }

@@ -8,8 +8,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "common/kvs_buf.h"
 #include "net/net.h"
 #include "persistence/persist.h"
+#include "protocol/resp.h"
 #include "replication/repl.h"
 
 #define REPL_IO_CHUNK (64 * 1024)
@@ -66,20 +68,22 @@ int kvs_repl_handle_sync(int fd) {
     return 0;
 }
 
-void kvs_repl_propagate(const char *cmd, const char *key, const char *value) {
-    // key and value come from one command line, so they fit in KVS_RBUF_MAX together
-    char line[KVS_RBUF_MAX + 16];
-    int  n;
-    if (value != NULL) {
-        n = snprintf(line, sizeof(line), "%s %s %s\r\n", cmd, key, value);
-    } else {
-        n = snprintf(line, sizeof(line), "%s %s\r\n", cmd, key);
-    }
-    if (n < 0 || n >= (int)sizeof(line)) {
-        fprintf(stderr, "repl: command too long to propagate, replicas may diverge\n");
+void kvs_repl_propagate(const char *cmd, const char *key, size_t klen, const char *value, size_t vlen) {
+    // a RESP array, so any key / value bytes reach the replica unchanged; the replica runs it
+    // through the same protocol code as a client's command. One buffer reused for every write.
+    static struct kvs_buf out;
+
+    const char *argv[3]     = {cmd, key, value};
+    size_t      argv_len[3] = {strlen(cmd), klen, vlen};
+    int         argc        = value != NULL ? 3 : 2;
+
+    kvs_buf_clear(&out);
+    if (resp_add_command(&out, argc, argv, argv_len) != 0) {
+        fprintf(stderr, "repl: out of memory, replicas may diverge\n");
         return;
     }
-    net_repl_broadcast(line, n);
+    net_repl_broadcast(out.data, out.len);
+    kvs_buf_shrink(&out, 64 * 1024); // do not keep a big value's buffer around
 }
 
 // ---------------- replica side ----------------

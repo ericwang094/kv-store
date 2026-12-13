@@ -16,6 +16,8 @@
  *   persistence               aof        # required: snapshot or aof
  *   mempool-size              10m        # required: size of each engine's pool
  *   mempool-block-size        128        # required
+ *   max-key-size              1m         # required: largest key a client may write
+ *   max-value-size            512m       # required: largest value a client may write
  *
  * One "name value" per line; '#' starts a comment, also after a value.
  * Sizes are bytes, with an optional k / m / g suffix.
@@ -61,22 +63,23 @@ struct kvs_pool_config {
     size_t mempool_block_size; // bytes of one pool block; larger allocations fall back to malloc
 };
 
+// size limits of what a client may write; only client writes are checked (the protocol layer).
+// Data loaded from dump.kvs / append.aof and a master's writes on a replica are taken as they are
+struct kvs_limit_config {
+    size_t max_key_size;   // bytes
+    size_t max_value_size; // bytes
+};
+
 struct kvs_config {
     struct kvs_server_config server;
     struct kvs_repl_config   repl;
     int                      persistence; // KVS_PERSIST_xxx
     struct kvs_pool_config   pool;        // used for each engine's own pool
+    struct kvs_limit_config  limit;
 };
 
 extern struct kvs_config g_cfg;
 
-/**
- * Load path into g_cfg. The file must exist and set every required setting (there are no
- * defaults): host-ip, port, persistence, mempool-size, mempool-block-size. role is optional
- * (missing = master); master-ip and master-port are for role replica only.
- * 0 ok, -1 on error (message printed): unreadable file, unknown name, bad role / persistence,
- * a missing required setting, or settings that do not fit together.
- */
 int kvs_config_load(const char *path);
 
 // "snapshot" / "aof", NULL if mode is not a KVS_PERSIST_xxx
