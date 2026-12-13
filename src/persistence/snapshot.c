@@ -3,9 +3,7 @@
 #endif
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -82,29 +80,31 @@ static int snapshot_write_cb(const char *key, size_t klen, const char *value, si
 
 
 
-// read one [len u32][bytes] field; its length goes to *len_out (the bytes may hold '\0').
-// The returned buffer (malloc'ed, '\0' after the bytes) is the caller's to free; NULL on error.
-static char *read_string(FILE *fp, uint32_t *len_out, uint32_t *crc) {
+// take a u32 (it may be unaligned in the file). 0 ok, -1 the file ends before it
+static int take_u32(struct kvs_map *m, uint32_t *out) {
+    const void *p = kvs_map_take(m, sizeof(*out));
+    if (p == NULL) {
+        return -1;
+    }
+    memcpy(out, p, sizeof(*out));
+    return 0;
+}
+
+// take one [len u32][bytes] field; its length goes to *len_out. Returns the bytes inside the mapped
+// file (no '\0' after them, nothing to free), NULL if the file ends before the field does
+static const char *take_string(struct kvs_map *m, uint32_t *len_out, uint32_t *crc) {
     uint32_t len;
-    if (read_exact(fp, &len, sizeof(len)) < 0) {
+    if (take_u32(m, &len) < 0) {
         return NULL;
     }
 
-    // no size check: the file is trusted (a bad length is a corrupt file)
-    *crc = crc32_update(*crc, &len, sizeof(len));
-
-    char *s = malloc(len + 1);
+    const char *s = kvs_map_take(m, len);
     if (s == NULL) {
         return NULL;
     }
 
-    if (read_exact(fp, s, len) < 0) {
-        free(s);
-        return NULL;
-    }
-
+    *crc = crc32_update(*crc, &len, sizeof(len));
     *crc = crc32_update(*crc, s, len);
-    s[len] = '\0';
     *len_out = len;
     return s;
 }
@@ -119,9 +119,9 @@ static int snapshot_save_fail(int fd, const char *tmp) {
     return -1;
 }
 
-static int snapshot_load_fail(FILE *fp, const char *reason) {
+static int snapshot_load_fail(struct kvs_map *m, const char *reason) {
     fprintf(stderr, "Snapshot load failed: %s\n", reason);
-    fclose(fp);
+    kvs_map_close(m);
     return -1;
 }
 
@@ -204,82 +204,76 @@ int kvs_snapshot_load(const char *path) {
         return -1;
     }
 
-    FILE *fp = fopen(path, "rb");
-    if (fp == NULL) {
-        if (errno == ENOENT) {
-            return 1;
-        }
-        perror("snapshot load fopen");
+    struct kvs_map m;
+    int ret = kvs_map_open(path, &m);
+    if (ret == 1) {
+        return 1; // no such file
+    }
+    if (ret < 0) {
+        perror("snapshot load open");
         return -1;
     }
 
-    char magic[4];
-    uint8_t version;
-    uint32_t count;
-    
     // read header
-    if (read_exact(fp, magic, sizeof(magic)) < 0 ||
-        read_exact(fp, &version, sizeof(version)) < 0 ||
-        read_exact(fp, &count, sizeof(count)) < 0) {
-        return snapshot_load_fail(fp, "truncated header");
+    const char *magic = kvs_map_take(&m, 4);
+    const uint8_t *version = kvs_map_take(&m, 1);
+    uint32_t count;
+    if (magic == NULL || version == NULL || take_u32(&m, &count) < 0) {
+        return snapshot_load_fail(&m, "truncated header");
     }
 
-    if (memcmp(magic, KVS_SNAPSHOT_MAGIC, sizeof(magic)) != 0) {
-        return snapshot_load_fail(fp, "bad magic, not a snapshot file");
+    if (memcmp(magic, KVS_SNAPSHOT_MAGIC, 4) != 0) {
+        return snapshot_load_fail(&m, "bad magic, not a snapshot file");
     }
 
-    if (version != KVS_SNAPSHOT_VERSION) {
-        return snapshot_load_fail(fp, "Unsupported version");
+    if (*version != KVS_SNAPSHOT_VERSION) {
+        return snapshot_load_fail(&m, "Unsupported version");
     }
 
     // read data entry by entry and put it into kvs engine
     uint32_t crc = 0;
     for (uint32_t i = 0; i < count; i++) {
-        uint8_t engine;
-        if (read_exact(fp, &engine, sizeof(engine)) < 0) {
-            return snapshot_load_fail(fp, "truncated record");
+        const uint8_t *engine = kvs_map_take(&m, 1);
+        if (engine == NULL) {
+            return snapshot_load_fail(&m, "truncated record");
         }
-        if (engine >= KVS_ENGINE_END) {
-            return snapshot_load_fail(fp, "bad engine");
+        if (*engine >= KVS_ENGINE_END) {
+            return snapshot_load_fail(&m, "bad engine");
         }
-        crc = crc32_update(crc, &engine, sizeof(engine));
+        crc = crc32_update(crc, engine, 1);
 
         uint32_t klen, vlen;
-        char    *key = read_string(fp, &klen, &crc);
+        const char *key = take_string(&m, &klen, &crc);
         if (key == NULL) {
-            return snapshot_load_fail(fp, "bad key");
+            return snapshot_load_fail(&m, "bad key");
         }
 
-        char  *value = read_string(fp, &vlen, &crc);
+        const char *value = take_string(&m, &vlen, &crc);
         if (value == NULL) {
-            free(key);
-            return snapshot_load_fail(fp, "bad value");
+            return snapshot_load_fail(&m, "bad value");
         }
 
-        int ret = kvs_engine_set(engine, key, klen, value, vlen);
-        free(key);
-        free(value);
-
-        if (ret != 0) {
-            return snapshot_load_fail(fp, "kvs engine set failed");
+        // the engine copies key and value, so they do not depend on the mapping
+        if (kvs_engine_set(*engine, key, klen, value, vlen) != 0) {
+            return snapshot_load_fail(&m, "kvs engine set failed");
         }
     }
 
     // read checksum and validation
     uint32_t crc_in_file;
-    if (read_exact(fp, &crc_in_file, sizeof(crc_in_file)) < 0) {
-        return snapshot_load_fail(fp, "missing crc");
+    if (take_u32(&m, &crc_in_file) < 0) {
+        return snapshot_load_fail(&m, "missing crc");
     }
 
     if (crc != crc_in_file) {
-        return snapshot_load_fail(fp, "crc mismatch, file is corrupt");
+        return snapshot_load_fail(&m, "crc mismatch, file is corrupt");
     }
 
-    if (fgetc(fp) != EOF) {
-        return snapshot_load_fail(fp, "trailing bytes after crc");
+    if (m.pos != m.len) {
+        return snapshot_load_fail(&m, "trailing bytes after crc");
     }
 
-    fclose(fp);
+    kvs_map_close(&m);
     printf("snapshot loaded: %u keys from %s\n", count, path);
     return 0;
 

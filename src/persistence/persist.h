@@ -10,6 +10,25 @@ uint32_t crc32_update(uint32_t crc, const void *data, size_t len);
 int fsync_dir(const char *path);
 int read_exact(FILE *fp, void *buf, size_t n);
 
+// ------- mmap: load a file -----
+
+// a whole file mapped read-only: its bytes are data[0 .. len)
+struct kvs_map {
+    const char *data;
+    size_t      len;
+    size_t      pos; // bytes already taken
+};
+
+// 0 ok, 1 file does not exist, -1 error (errno). An empty file is ok: len is 0
+int kvs_map_open(const char *path, struct kvs_map *m);
+
+// the next n bytes, NULL if fewer are left (nothing is taken then). Always read through this:
+// touching bytes past the end of a mapped file crashes the process.
+// The pointer may be unaligned (copy integers out with memcpy) and is valid until kvs_map_close
+const void *kvs_map_take(struct kvs_map *m, size_t n);
+
+void kvs_map_close(struct kvs_map *m);
+
 // ------- SNAPSHOT -----
 
 /**

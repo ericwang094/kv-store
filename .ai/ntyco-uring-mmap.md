@@ -1,6 +1,6 @@
 # NtyCo 网络层 + io_uring 落盘 + mmap 加载
 
-> 状态：**阶段 1、2.1、2.2 已完成；2.3（合并落盘）先跳过，下一步是阶段 3。** 每一步都等你说可以改再动手。
+> 状态：**阶段 1、2.1、2.2、3 已完成；2.3（合并落盘）先跳过，下一步是阶段 4。** 每一步都等你说可以改再动手。
 
 ## Context
 老师的要求：网络层用 [NtyCo](https://github.com/wangbojing/NtyCo)，持久化数据落盘用 io_uring，数据加载用 mmap。
@@ -129,6 +129,21 @@
 | 2.1 | 写 `uring_file`：写一段数据、fsync | 新增 `uring_file.{h,c}`，改 `Makefile` | 已完成 |
 | 2.2 | AOF 的 `write + fsync` 换成 2.1 的函数，仍然每条命令落盘一次 | `aof.c` | 已完成 |
 | 2.3 | NtyCo 下合并落盘，加落盘测试 | `aof.c`、`persist.h`、`ntyco.c`、`tests/` | **先跳过** |
+
+阶段 3 分两步：
+
+| 步骤 | 内容 | 改哪些文件 | 状态 |
+|---|---|---|---|
+| 3.1 | SAVE 和 SYNC 写快照用 io_uring，`fsync_dir` 也一起换 | `snapshot.c`、`persist_util.c` | 已完成 |
+| 3.2 | 从节点接收快照时，写文件用 io_uring | `replication.c` | 已完成 |
+
+阶段 4 分三步：
+
+| 步骤 | 内容 | 改哪些文件 | 状态 |
+|---|---|---|---|
+| 4.1 | 写 mmap 的公共函数：打开映射、带边界检查地取数据、关闭 | `persist_util.c`、`persist.h` | 未开始 |
+| 4.2 | 加载快照（`dump.kvs`、从节点的 `repl.kvs`）改用 4.1 的函数 | `snapshot.c` | 未开始 |
+| 4.3 | 加载 AOF（`append.aof`）改用 4.1 的函数 | `aof.c` | 未开始 |
 
 ## 涉及文件
 | 文件 | 阶段 | 为什么要改 |
