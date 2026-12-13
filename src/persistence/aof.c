@@ -12,6 +12,7 @@
 
 #include "kv_engine/engine.h"
 #include "persistence/persist.h"
+#include "persistence/uring_file.h"
 
 
 typedef enum {
@@ -37,22 +38,6 @@ typedef struct {
 
 static int g_aof_fd = -1;  // -1 means no AOF file, append nothing
 
-static int write_all(int fd, const void *buf, size_t n) {
-    const char *p = buf;
-    while (n > 0) {
-        ssize_t w = write(fd, p, n);
-        if (w < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        p += w;
-        n -= (size_t)w;
-    }
-    return 0;
-}
-
 int kvs_aof_open(const char *path) {
     if (path == NULL) {
         return -1;
@@ -75,7 +60,7 @@ int kvs_aof_open(const char *path) {
         unsigned char header[KVS_AOF_HEADER_SIZE];
         memcpy(header, KVS_AOF_MAGIC, 4);
         header[4] = KVS_AOF_VERSION;
-        if (write_all(fd, header, sizeof(header)) < 0 || fsync(fd) != 0 || fsync_dir(path) != 0) {
+        if (kvs_uring_write(fd, header, sizeof(header), -1) < 0 || kvs_uring_fsync(fd) != 0 || fsync_dir(path) != 0) {
             perror("aof write header");
             close(fd);
             return -1;
@@ -142,7 +127,7 @@ int kvs_aof_append(uint8_t engine, uint8_t op, const char *key, size_t key_len, 
     p += 4;
 
     int ret = 0;
-    if (write_all(g_aof_fd, buf, need) < 0 || fsync(g_aof_fd) != 0) {
+    if (kvs_uring_write(g_aof_fd, buf, need, -1) < 0 || kvs_uring_fsync(g_aof_fd) != 0) {
         perror("aof append");
         ret = -1;
     }
@@ -160,7 +145,7 @@ void kvs_aof_close(void) {
         return;
     }
 
-    fsync(g_aof_fd);
+    kvs_uring_fsync(g_aof_fd);
     close(g_aof_fd);
     g_aof_fd = -1;
 }
@@ -172,7 +157,7 @@ int kvs_aof_reset(void) {
 
     // keep only the header. fd is O_APPEND, so the next write goes to the
     // new end of file automatically, no lseek needed
-    if (ftruncate(g_aof_fd, KVS_AOF_HEADER_SIZE) != 0 || fsync(g_aof_fd) != 0) {
+    if (ftruncate(g_aof_fd, KVS_AOF_HEADER_SIZE) != 0 || kvs_uring_fsync(g_aof_fd) != 0) {
         perror("aof reset");
         return -1;
     }
@@ -293,7 +278,7 @@ static int aof_truncate(const char *path, off_t len) {
         return -1;
     }
 
-    int ret = (ftruncate(fd, len) == 0 && fsync(fd) == 0) ? 0 : -1;
+    int ret = (ftruncate(fd, len) == 0 && kvs_uring_fsync(fd) == 0) ? 0 : -1;
     if (ret != 0) {
         perror("aof truncate");
     }
