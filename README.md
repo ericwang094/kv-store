@@ -4,6 +4,21 @@
 
 ## 编译
 
+### 依赖
+
+| 依赖 | 用途 | 是否必需 |
+|---|---|---|
+| `gcc`、`make` | 编译 | 必需 |
+| `liburing-dev` | io_uring 版网络层（`NET_SRC=src/net/proactor.c`） | 只有用 io_uring 时需要；默认的 epoll 版不需要 |
+| `libhiredis-dev` | RESP 测试 `out/test_resp`（Redis 官方 C 客户端） | 只有跑这个测试时需要 |
+| `redis-tools` | `redis-cli`、`redis-benchmark`，手动操作和压测 | 可选 |
+
+Ubuntu / Debian 上安装：
+
+```bash
+sudo apt install build-essential liburing-dev libhiredis-dev redis-tools
+```
+
 ```bash
 make all                          # 网络层默认用 epoll (src/net/reactor.c)
 make all NET_SRC=src/net/proactor.c   # 或者用 io_uring，需要 liburing
@@ -38,49 +53,6 @@ make test                         # 单元测试：内存池、哈希表、数�
 | 跳表 | `SSET` `SGET` `SDEL` `SMOD` `SEXIST` |
 
 `SAVE`（保存快照）作用于全部引擎，只在 `persistence snapshot` 模式下可用。
-
-### 协议：RESP
-
-请求有两种格式，按每条命令的第一个字节区分：
-- **RESP**（第一个字节是 `*`）：Redis 客户端用的格式。每个参数都带长度，所以可以包含任意字节，例如 `HSET name "hello world"` 发出去是 `*3\r\n$4\r\nHSET\r\n$4\r\nname\r\n$11\r\nhello world\r\n`。
-- **inline**（其他情况）：一行一条命令，参数用空格分开，方便用 `nc` 手动调试。参数里不能有空格和换行。
-
-不管请求用哪种格式，回复都是 RESP：
-
-| 情况 | 回复 |
-|---|---|
-| SET / MOD / DEL / SAVE 成功 | `+OK` |
-| GET 找到 / 不存在 | `$<长度>\r\n<value>` / `$-1`（nil） |
-| EXIST | `:1` / `:0` |
-| SET 时 key 已存在 | `-ERR key exists` |
-| MOD / DEL 时 key 不存在 | `-ERR no such key` |
-| key / value 超过上限 | `-ERR key too large` / `-ERR value too large` |
-| 在从节点上写 | `-READONLY You can't write against a read only replica.` |
-| 不认识的命令、参数个数不对 | `-ERR unknown command ...` / `-ERR wrong number of arguments ...` |
-| 请求格式错误 | `-ERR Protocol error: ...`，然后服务器关闭连接 |
-
-单个参数超过 `max-key-size` 和 `max-value-size` 中较大的那个，也算格式错误（和 Redis 的 `proto-max-bulk-len` 一样）。
-
-```
-$ redis-cli -p 9000
-127.0.0.1:9000> HSET name "hello world"
-OK
-127.0.0.1:9000> HGET name
-"hello world"
-127.0.0.1:9000> HEXIST nokey
-(integer) 0
-127.0.0.1:9000> HGET nokey
-(nil)
-
-$ nc 127.0.0.1 9000
-RBSET name king
-+OK
-RBGET name
-$4
-king
-```
-
-`redis-benchmark` 只能用自定义命令测试（它的 `-t set,get` 发送的是不带前缀的 `SET` / `GET`），例如 `redis-benchmark -p 9000 -n 100000 -r 100000 HGET key:__rand_int__`。用 `HSET` 等写命令压测时，随机 key 重复会得到 `-ERR key exists`，这些请求会被算作错误。
 
 ## 实现的功能
 

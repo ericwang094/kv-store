@@ -17,7 +17,7 @@ ENGINE_SRC = src/kv_engine/engine.c src/kv_engine/kvs_array.c src/kv_engine/kvs_
 ENGINE_HDR = src/kv_engine/engine.h src/kv_engine/kvs_types.h src/kv_engine/kvs_array.h \
              src/kv_engine/kvs_hash.h src/kv_engine/kvs_rbtree.h src/kv_engine/kvs_skiplist.h
 
-all: out/kvstore out/test_kv_store out/test_replication out/test_kvstore_write_read_perf out/test_kvstore_write_50k out/test_kvstore_read_50k
+all: out/kvstore out/test_kv_store out/test_replication out/test_kvstore_write_read_perf out/test_kvstore_write_50k out/test_kvstore_read_50k out/test_resp
 
 out/kvstore: $(SERVER_SRC) $(ENGINE_SRC) $(SERVER_HDR) $(ENGINE_HDR)
 	@mkdir -p out
@@ -39,7 +39,6 @@ out/test_kvstore_read_50k: tests/integration_test/test_kvstore_read_50k.c tests/
 	@mkdir -p out
 	$(CC) $(CFLAGS) -O2 -Itests $(filter %.c,$^) -o $@
 
-# needs hiredis (sudo apt install libhiredis-dev), so it is not part of `make all`: make out/test_resp
 out/test_resp: tests/integration_test/test_resp.c tests/net_util.c tests/net_util.h
 	@mkdir -p out
 	$(CC) $(CFLAGS) -Itests $(filter %.c,$^) -o $@ -lhiredis

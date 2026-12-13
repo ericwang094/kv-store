@@ -27,7 +27,6 @@ int kvs_snapshot_load(const char *path);
 #define KVS_SNAPSHOT_PATH "dump.kvs"
 #define KVS_SNAPSHOT_MAGIC "KVS1"
 #define KVS_SNAPSHOT_VERSION 2
-#define KVS_SNAPSHOT_MAX_LEN  (1u << 20)  // limit key/value to be 1M,
 
 // 0 success, < 0 error
 int kvs_snapshot_save(const char *path);
@@ -61,9 +60,11 @@ enum {
 // open for appending, create with a header if is missing. 0 ok, < 0 error
 int kvs_aof_open(const char *path);
 
-// append one record (op on engine) and fsync. value is NULL for DEL.
+// append one record (op on engine) and fsync. value is NULL (and value_len 0) for DEL.
+// key / value are binary safe: key_len / value_len bytes, '\0' included.
 // 0 ok, < 0 write fail
-int kvs_aof_append(uint8_t engine, uint8_t op, const char *key, const char *value);
+int kvs_aof_append(uint8_t engine, uint8_t op, const char *key, size_t key_len, const char *value,
+                   size_t value_len);
 void kvs_aof_close(void);
 
 // drop all records, keep the header. 0 ok, < 0 error.

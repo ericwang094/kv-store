@@ -1,18 +1,22 @@
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h> // close
+#include <strings.h>
+#include <unistd.h>
 
 #include "net/net.h"
 #include "kv_engine/engine.h"
 #include "config/config.h"
 #include "persistence/persist.h"
+#include "protocol/resp.h"
 #include "replication/repl.h"
 
-#define KVS_MAX_TOKENS 128
-// a pipeline batch needs room for one more reply before running the next line; every reply
-// is one line, only GET's carries a value
-#define KVS_RESP_RESERVE 64
+// a pipeline stops running commands once this many reply bytes are waiting; the rest run
+// after those have been sent (one reply may be bigger, e.g. GET of a big value)
+#define KVS_RESPONSE_SOFT_MAX (16 * 1024)
+// room for the command name and the RESP framing on top of the biggest key + value
+#define KVS_REQUEST_OVERHEAD (64 * 1024)
 
 int g_cur_fd            = -1; // see net/net.h
 int g_cur_from_master   = 0;
@@ -36,10 +40,9 @@ struct kvs_command {
     const char *name;
     int         op;
     int         engine; // KVS_ENGINE_xxx; -1 for commands that are not about one engine
-    int         argc;   // token count, including the command name
+    int         argc;   // argument count, including the command name (at most KVS_MAX_ARGS)
 };
 
-// the prefix picks the engine: A array, H hash, RB rbtree, S skiplist
 static const struct kvs_command commands[] = {
     {"ASET",    KVS_OP_SET,   KVS_ENGINE_ARRAY,    3},
     {"AGET",    KVS_OP_GET,   KVS_ENGINE_ARRAY,    2},
@@ -71,244 +74,214 @@ static const struct kvs_command commands[] = {
 
 #define KVS_COMMAND_COUNT ((int)(sizeof(commands) / sizeof(commands[0])))
 
-static const struct kvs_command *kvs_find_command(const char *name) {
+static const struct kvs_command *kvs_find_command(const char *name, size_t len) {
     for (int i = 0; i < KVS_COMMAND_COUNT; i++) {
-        if (strcmp(name, commands[i].name) == 0) {
+        if (strlen(commands[i].name) == len && strncasecmp(name, commands[i].name, len) == 0) {
             return &commands[i];
         }
     }
     return NULL;
 }
 
-// split one line into tokens. Returns the token count, -1 if there are more than KVS_MAX_TOKENS
-int kvs_split_token(char *msg, char *tokens[]) {
-    if (msg == NULL || tokens == NULL) {
-        return -1;
-    }
-
-    int idx = 0;
-
-    // 1. First call passes the string
-    char *token = strtok(msg, " \r\n");
-
-    // 2. Loop until tokens remain
-    while (token != NULL) {
-        if (idx == KVS_MAX_TOKENS) {
-            return -1; // too many tokens, tokens[] is full
-        }
-        tokens[idx++] = token;
-        token = strtok(NULL, " \r\n");
-    }
-
-    return idx;
-}
-
-// write one reply line; if it doesn't fit in cap, write "ERROR\r\n" instead.
-// cap is always >= KVS_RESP_RESERVE here, so the ERROR line itself always fits
-static int kvs_reply(char *response, int cap, const char *fmt, const char *arg) {
-    int n = snprintf(response, cap, fmt, arg);
-    if (n < 0 || n >= cap) {
-        n = snprintf(response, cap, "ERROR\r\n");
-    }
-    return n;
+// a write: replicas refuse it from clients, and its key / value sizes are checked
+static int kvs_is_write(int op) {
+    return op == KVS_OP_SET || op == KVS_OP_MOD || op == KVS_OP_DEL;
 }
 
 // reply to a SET / DEL / MOD from the engine's return value.
 // positive: SET -> the key already exists, DEL / MOD -> the key does not exist
-static int kvs_reply_write(char *response, int cap, int ret, const char *positive) {
+static int kvs_reply_write(struct kvs_buf *out, int ret, const char *positive) {
     if (ret < 0) {
-        return kvs_reply(response, cap, "ERROR\r\n", NULL);
+        return resp_add_error(out, "ERR engine error");
     }
     if (ret == 0) {
-        return kvs_reply(response, cap, "OK\r\n", NULL);
+        return resp_add_status(out, "OK");
     }
-    return kvs_reply(response, cap, positive, NULL);
+    return resp_add_error(out, "%s", positive);
 }
 
-// HSET key value
-// tokens[0]: command, e.g. HSET
-// tokens[1]: key
-// tokens[2]: value
-// cap: space left in response
-int kvs_filter_protocol(char **tokens, int count, char *response, int cap) {
-    if (tokens == NULL || count <= 0 || tokens[0] == NULL || response == NULL || cap <= 0) {
-        return -1;
+/*
+ * run one command and append its RESP reply to out. 0 ok, -1 out of memory.
+ *   HSET key value
+ *   argv[0]: command, e.g. HSET    argv[1]: key    argv[2]: value
+ * Keys and values are binary safe: always used with their lengths (argv_len), never as C strings.
+ */
+int kvs_filter_protocol(const struct resp_cmd *cmd, struct kvs_buf *out) {
+    const struct kvs_command *c = kvs_find_command(cmd->argv[0], cmd->argv_len[0]);
+    if (c == NULL) {
+        // e.g. COMMAND DOCS (redis-cli) or CONFIG GET (redis-benchmark): both carry on after an error
+        return resp_add_error(out, "ERR unknown command '%.*s'", (int)cmd->argv_len[0], cmd->argv[0]);
     }
-
-    // unknown command, or wrong number of arguments
-    const struct kvs_command *cmd = kvs_find_command(tokens[0]);
-    if (cmd == NULL || count != cmd->argc) {
-        return kvs_reply(response, cap, "ERROR\r\n", NULL);
+    if (cmd->argc != c->argc) {
+        return resp_add_error(out, "ERR wrong number of arguments for '%s' command", c->name);
     }
 
     if (g_is_replica) {
         // no cascading: a replica does not serve SYNC
-        if (cmd->op == KVS_OP_SYNC) {
-            return kvs_reply(response, cap, "ERROR\r\n", NULL);
+        if (c->op == KVS_OP_SYNC) {
+            return resp_add_error(out, "ERR SYNC is not available on a replica");
         }
         // writes only come from the master; clients may only read
-        if (!g_cur_from_master &&
-            (cmd->op == KVS_OP_SET || cmd->op == KVS_OP_MOD || cmd->op == KVS_OP_DEL || cmd->op == KVS_OP_SAVE)) {
-            return kvs_reply(response, cap, "ERROR READONLY\r\n", NULL);
+        if (!g_cur_from_master && (kvs_is_write(c->op) || c->op == KVS_OP_SAVE)) {
+            return resp_add_error(out, "READONLY You can't write against a read only replica.");
         }
     }
 
-    int   length = 0;
-    int   ret    = 0;
-    int   eng    = cmd->engine;
-    char *key    = tokens[1];
-    char *value  = tokens[2];
+    int         eng   = c->engine;
+    const char *key   = cmd->argc > 1 ? cmd->argv[1] : NULL;
+    size_t      klen  = cmd->argc > 1 ? cmd->argv_len[1] : 0;
+    const char *value = cmd->argc > 2 ? cmd->argv[2] : NULL;
+    size_t      vlen  = cmd->argc > 2 ? cmd->argv_len[2] : 0;
 
-    switch (cmd->op) {
+    // size limits apply to what clients write; a master's writes are taken as they are
+    if (kvs_is_write(c->op) && !g_cur_from_master) {
+        if (klen > g_cfg.limit.max_key_size) {
+            return resp_add_error(out, "ERR key too large (%zu bytes, max-key-size is %zu)", klen,
+                                  g_cfg.limit.max_key_size);
+        }
+        if (vlen > g_cfg.limit.max_value_size) {
+            return resp_add_error(out, "ERR value too large (%zu bytes, max-value-size is %zu)", vlen,
+                                  g_cfg.limit.max_value_size);
+        }
+    }
+
+    int ret = 0;
+    switch (c->op) {
         // SET / DEL / MOD: kvs_aof_append writes only in aof mode (in snapshot mode the AOF is
         // never opened, and appending to an unopened AOF does nothing)
         case KVS_OP_SET:
-            ret = kvs_engine_set(eng, key, value);
+            ret = kvs_engine_set(eng, key, klen, value, vlen);
 
             // the engine changed: replicas must change too, even if the AOF write below fails
             if (ret == 0) {
-                kvs_repl_propagate(cmd->name, key, value);
+                kvs_repl_propagate(c->name, key, klen, value, vlen);
             }
 
             // save aof file
-            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_SET, key, value) < 0) {
+            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_SET, key, klen, value, vlen) < 0) {
                 ret = -1;
             }
 
-            length = kvs_reply_write(response, cap, ret, "EXIST\r\n");
-            break;
+            return kvs_reply_write(out, ret, "ERR key exists");
         case KVS_OP_GET: {
-            char *result = kvs_engine_get(eng, key);
-
-            if (result == NULL) {
-                length = kvs_reply(response, cap, "NO EXIST\r\n", NULL);
-            } else {
-                // a long value may not fit: GET has no side effect, so ERROR is safe
-                length = kvs_reply(response, cap, "%s\r\n", result);
-            }
-            break;
+            size_t      rlen   = 0;
+            const char *result = kvs_engine_get(eng, key, klen, &rlen);
+            return result == NULL ? resp_add_nil(out) : resp_add_bulk(out, result, rlen);
         }
         case KVS_OP_DEL:
-            ret = kvs_engine_del(eng, key);
+            ret = kvs_engine_del(eng, key, klen);
 
             if (ret == 0) {
-                kvs_repl_propagate(cmd->name, key, NULL);
+                kvs_repl_propagate(c->name, key, klen, NULL, 0);
             }
 
-            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_DEL, key, NULL) < 0) {
+            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_DEL, key, klen, NULL, 0) < 0) {
                 ret = -1;
             }
 
-            length = kvs_reply_write(response, cap, ret, "NO EXIST\r\n");
-            break;
+            return kvs_reply_write(out, ret, "ERR no such key");
         case KVS_OP_MOD:
-            ret = kvs_engine_mod(eng, key, value);
+            ret = kvs_engine_mod(eng, key, klen, value, vlen);
 
             if (ret == 0) {
-                kvs_repl_propagate(cmd->name, key, value);
+                kvs_repl_propagate(c->name, key, klen, value, vlen);
             }
 
-            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_MOD, key, value) < 0) {
+            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_MOD, key, klen, value, vlen) < 0) {
                 ret = -1;
             }
 
-            length = kvs_reply_write(response, cap, ret, "NO EXIST\r\n");
-            break;
+            return kvs_reply_write(out, ret, "ERR no such key");
         case KVS_OP_EXIST:
-            ret = kvs_engine_exist(eng, key);
-
-            if (ret == 0) {
-                length = kvs_reply(response, cap, "EXIST\r\n", NULL);
-            } else {
-                length = kvs_reply(response, cap, "NO EXIST\r\n", NULL);
-            }
-            break;
+            return resp_add_int(out, kvs_engine_exist(eng, key, klen) == 0 ? 1 : 0);
         case KVS_OP_SAVE:
             // only snapshot mode has SAVE; in aof mode every write is already on disk
             if (g_cfg.persistence != KVS_PERSIST_SNAPSHOT) {
-                length = kvs_reply(response, cap, "ERROR\r\n", NULL);
-                break;
+                return resp_add_error(out, "ERR SAVE is not available in aof mode");
             }
-            ret = kvs_snapshot_save(KVS_SNAPSHOT_PATH);
-            if (ret == 0) {
-                length = kvs_reply(response, cap, "OK\r\n", NULL);
-            } else {
-                length = kvs_reply(response, cap, "ERROR\r\n", NULL);
+            if (kvs_snapshot_save(KVS_SNAPSHOT_PATH) != 0) {
+                return resp_add_error(out, "ERR snapshot save failed");
             }
-            break;
+            return resp_add_status(out, "OK");
         case KVS_OP_SYNC:
             // on success the reply (FULLSYNC header + snapshot) goes to the connection's
-            // replication buffer, not to response, so length stays 0
+            // replication buffer, not to out: nothing is appended here
             if (kvs_repl_handle_sync(g_cur_fd) != 0) {
-                length = kvs_reply(response, cap, "ERROR\r\n", NULL);
+                return resp_add_error(out, "ERR SYNC failed");
             }
-            break;
+            return 0;
         default:
-            length = kvs_reply(response, cap, "ERROR\r\n", NULL);
-            break;
+            return resp_add_error(out, "ERR unknown command");
     }
-
-    return length;
 }
 
-// pipeline: run every complete line in msg, one reply line per command, in order.
-// A line without '\n' is a partial command (TCP may split it across recvs): it is left
-// unconsumed and runs once the rest arrives. See msg_handler in net/net.h.
-int kvs_protocol(char *msg, int length, char *response, int *consumed) {
-
-    if (msg == NULL || length < 0 || response == NULL || consumed == NULL) {
+// pipeline: run every complete command in msg (RESP or inline, see protocol/resp.h), in order,
+// appending one reply per command to out. An incomplete command is left unconsumed and runs
+// once the rest arrives. See msg_handler in net/net.h.
+int kvs_protocol(const char *msg, size_t length, struct kvs_buf *out, size_t *consumed) {
+    if ((msg == NULL && length > 0) || out == NULL || consumed == NULL) {
         return -1;
     }
 
-    int out = 0; // bytes written to response
-    int pos = 0; // bytes of msg consumed
+    // a bulk string may be as long as the biggest key or value. A master's stream is taken as
+    // it is (its writes passed the limits on the master), so a replica does not refuse it.
+    struct resp_limits lim;
+    if (g_cur_from_master) {
+        lim.max_bulk    = SIZE_MAX / 4;
+        lim.max_request = SIZE_MAX / 2;
+    } else {
+        size_t biggest  = g_cfg.limit.max_key_size > g_cfg.limit.max_value_size ? g_cfg.limit.max_key_size
+                                                                                 : g_cfg.limit.max_value_size;
+        lim.max_bulk    = biggest;
+        lim.max_request = g_cfg.limit.max_key_size + g_cfg.limit.max_value_size + KVS_REQUEST_OVERHEAD;
+    }
+
+    size_t pos = 0; // bytes of msg consumed
+    int    ret = 0;
 
     while (pos < length) {
-        char *line = msg + pos;
-        char *nl   = memchr(line, '\n', length - pos);
-        if (nl == NULL) {
-            break; // partial line: wait for more data
-        }
-
-        // not enough response space for another reply: stop here, the remaining
-        // lines stay in the buffer and run after this response has been sent
-        if (KVS_RESPONSE_MAX - out < KVS_RESP_RESERVE) {
+        // enough replies waiting: send them first, the remaining commands run afterwards
+        if (kvs_buf_pending(out) >= KVS_RESPONSE_SOFT_MAX) {
             break;
         }
 
-        *nl = '\0';
-        if (nl > line && nl[-1] == '\r') {  // nl[-1] == *(nl - 1), get the previous char
-            nl[-1] = '\0';
+        struct resp_cmd cmd;
+        const char     *err = NULL;
+        ssize_t         n   = resp_parse(msg + pos, length - pos, &lim, &cmd, &err);
+        if (n == 0) {
+            break; // incomplete: wait for more data
         }
-        pos = (int)(nl - msg) + 1;
+        if (n < 0) {
+            // the stream cannot be trusted any more: reply the error, drop the rest, close
+            if (resp_add_error(out, "ERR %s", err) != 0) {
+                return -1;
+            }
+            pos = length;
+            ret = 1;
+            break;
+        }
+        pos += (size_t)n;
 
-        char *tokens[KVS_MAX_TOKENS] = {0};
-        int   count = kvs_split_token(line, tokens);
-        if (count == 0) {
-            continue; // empty line, no reply
-        }
-
-        int n;
-        int is_sync = count > 0 && strcmp(tokens[0], "SYNC") == 0;
-        if (count < 0) {
-            n = kvs_reply(response + out, KVS_RESPONSE_MAX - out, "ERROR\r\n", NULL);
-        } else {
-            n = kvs_filter_protocol(tokens, count, response + out, KVS_RESPONSE_MAX - out);
-        }
-        if (n > 0) {
-            out += n;
+        if (cmd.argc == 0) {
+            continue; // empty line / empty array, no reply
         }
 
-        // a successful SYNC turns this connection into a replica link:
+        size_t before  = out->len;
+        int    is_sync = resp_arg_is(&cmd, 0, "SYNC");
+        if (kvs_filter_protocol(&cmd, out) != 0) {
+            return -1; // out of memory for the reply
+        }
+
+        // a successful SYNC (no reply written) turns this connection into a replica link:
         // nothing after it on this connection is run as a command
-        if (is_sync && n == 0) {
+        if (is_sync && out->len == before) {
             pos = length;
             break;
         }
     }
 
     *consumed = pos;
-    return out;
+    return ret;
 }
 
 int init_kvengine(void) {
@@ -362,6 +335,8 @@ int main(int argc, char *argv[]) {
     printf("config: persistence %s\n", kvs_persist_name(g_cfg.persistence));
     printf("config: mempool-size %zu, mempool-block-size %zu (each engine)\n", g_cfg.pool.mempool_size,
            g_cfg.pool.mempool_block_size);
+    printf("config: max-key-size %zu, max-value-size %zu\n", g_cfg.limit.max_key_size,
+           g_cfg.limit.max_value_size);
 
     g_is_replica = is_replica;
     int ret = init_kvengine();

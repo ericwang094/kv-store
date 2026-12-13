@@ -4,16 +4,27 @@
 /*
  * Network layer: exactly one of net/reactor.c (epoll, the default) / net/proactor.c
  * (io_uring) is linked (NET_SRC in the Makefile). Both provide the functions below.
+ *
+ * It knows nothing about the protocol: it receives bytes into a per-connection read buffer
+ * that grows as needed, hands them to the msg_handler, and sends what the handler appended.
+ * How big a request may get is the handler's call (it refuses one that is too large).
  */
+#include <stddef.h>
 
-#define KVS_RBUF_MAX 4096      // per-connection read buffer: the longest single command line
-#define KVS_RESPONSE_MAX 16384 // 16K longest response produced by one handler call
+#include "common/kvs_buf.h"
 
-// Run every complete ('\n'-terminated) line in msg, write the replies to response
-// (at most KVS_RESPONSE_MAX bytes) and return the reply length, < 0 on error.
-// *consumed is the number of bytes handled; it always ends right after a '\n'.
-// The rest (a partial line, or lines left for lack of response space) stays for the next call.
-typedef int (*msg_handler)(char *msg, int length, char *response, int *consumed);
+#define KVS_RBUF_CHUNK   (16 * 1024) // free room made in the read buffer before every recv
+#define KVS_BUF_IDLE_MAX (64 * 1024) // an idle connection keeps buffers up to this size, frees bigger ones
+
+/*
+ * Run the complete commands in msg[0..length) and append their replies to out.
+ * *consumed is the number of bytes handled; the rest (an incomplete command, or commands left
+ * because out already holds enough replies) stays for the next call. msg may be NULL when
+ * length is 0.
+ * Returns 0 ok, 1 close the connection once out has been sent (e.g. a protocol error),
+ * -1 error (close it now).
+ */
+typedef int (*msg_handler)(const char *msg, size_t length, struct kvs_buf *out, size_t *consumed);
 
 // host_ip: IPv4 address to listen on ("0.0.0.0" = every interface).
 // master_fd: on a replica, the connection to the master after the full sync; -1 otherwise.
@@ -31,11 +42,11 @@ extern int g_cur_from_master;
 // replication output: mark fd as a replica connection, then queue bytes to it.
 // 0 ok, -1 on error
 int  net_repl_attach(int fd);
-int  net_repl_append(int fd, const char *data, int len);
+int  net_repl_append(int fd, const char *data, size_t len);
 void net_repl_detach(int fd); // undo attach (drops anything queued)
 // queue data to every replica connection (sent once the current event batch is done).
-// A replica whose unsent output would exceed KVS_REPL_OUTBUF_MAX is disconnected.
+// A replica with more than KVS_REPL_OUTBUF_MAX unsent bytes is disconnected.
 // Returns the number of replicas the data was queued to, -1 if not supported.
-int  net_repl_broadcast(const char *data, int len);
+int  net_repl_broadcast(const char *data, size_t len);
 
 #endif
