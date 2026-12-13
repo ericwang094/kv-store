@@ -54,6 +54,31 @@ make test                         # 单元测试：内存池、哈希表、数�
 
 `SAVE`（保存快照）作用于全部引擎，只在 `persistence snapshot` 模式下可用。
 
+## 客户端链接
+
+
+```
+# redis-cli
+redis-cli -h 192.168.131.128 -p 9000
+
+192.168.131.128:9000> HSET name eric
+192.168.131.128:9000> HGET name
+"eric"
+
+# special chars
+192.168.131.128:9000> HSET "line\r\nbreak" "a b\r\nc\x00d\xff"
+192.168.131.128:9000> HGET "line\r\nbreak"
+"a b\r\nc\x00d\xff"
+
+# bigfile 
+
+redis-cli -p 9000 -x HSET bigfile < tests/fixtures/big_file.md
+redis-cli -p 9000 HGET bigfile > out.md
+
+diff tests/fixtures/big_file.md out.md
+```
+
+
 ## 实现的功能
 
 - **存储引擎**：数组、红黑树、哈希表、跳表四种实现，同时运行在一个服务里，通过统一的 ops 表分发，用命令前缀（`A` / `H` / `RB` / `S`）选择。
@@ -125,7 +150,7 @@ make out/test_resp
     ./out/kvstore_read_50k a
     ```
 
-- 增量j持久化
+- 增量持久化
     - 更改 `kvstore.conf` 将 `persistenec` 设置成aof
     - 开启 kvstore
     - 写入5万条混有所有存储引擎的数据

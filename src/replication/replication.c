@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <netdb.h>
 #include <stdio.h>
@@ -11,6 +12,7 @@
 #include "common/kvs_buf.h"
 #include "net/net.h"
 #include "persistence/persist.h"
+#include "persistence/uring_file.h"
 #include "protocol/resp.h"
 #include "replication/repl.h"
 
@@ -166,38 +168,39 @@ static int connect_master(const char *host, int port) {
 
 // receive exactly len bytes into path and fsync it. 0 ok, -1 on error
 static int recv_snapshot(int fd, const char *path, long len) {
-    FILE *fp = fopen(path, "wb");
-    if (fp == NULL) {
+    int file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (file < 0) {
         perror("replicaof: open snapshot file");
         return -1;
     }
 
     static char buf[REPL_IO_CHUNK];
     while (len > 0) {
+        // MSG_WAITALL: wait until buf is full (or len bytes are there), so the writes are big
         size_t want = len < REPL_IO_CHUNK ? (size_t)len : REPL_IO_CHUNK;
-        int    n    = recv(fd, buf, want, 0);
+        int    n    = recv(fd, buf, want, MSG_WAITALL);
         if (n < 0 && errno == EINTR) {
             continue;
         }
         if (n <= 0) {
             fprintf(stderr, "replicaof: master closed during full sync (%ld bytes missing)\n", len);
-            fclose(fp);
+            close(file);
             return -1;
         }
-        if (fwrite(buf, 1, n, fp) != (size_t)n) {
+        if (kvs_uring_write(file, buf, (size_t)n, -1) != 0) {
             perror("replicaof: write snapshot file");
-            fclose(fp);
+            close(file);
             return -1;
         }
         len -= n;
     }
 
-    if (fflush(fp) != 0 || fsync(fileno(fp)) != 0) {
+    if (kvs_uring_fsync(file) != 0) {
         perror("replicaof: sync snapshot file");
-        fclose(fp);
+        close(file);
         return -1;
     }
-    fclose(fp);
+    close(file);
     return 0;
 }
 
