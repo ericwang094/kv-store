@@ -5,6 +5,7 @@
 #include <libgen.h>
 
 #include "persistence/persist.h"
+#include "persistence/uring_file.h"
 
 
 uint32_t crc32_update(uint32_t crc, const void *data, size_t len) {
@@ -42,7 +43,7 @@ int fsync_dir(const char *path) {
         return -1;
     }
 
-    ret = fsync(dfd);
+    ret = kvs_uring_fsync(dfd);
     close(dfd);
 
     return ret;
