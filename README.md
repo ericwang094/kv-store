@@ -1,6 +1,6 @@
 # kv-store
 
-一个用 C 写的内存 KV 存储服务器，使用 Redis 的 RESP 协议（同时兼容一行一条的文本命令）提供 SET / GET / DEL / MOD / EXIST 等命令。四种存储引擎同时可用，key 和 value 可以包含任意字节（空格、`\r\n`、`\0`），也可以很大。还支持内存池、持久化和主从同步，可以直接用 `redis-cli`、`hiredis`、`redis-benchmark` 操作。
+一个用 C 写的内存 KV 存储服务器，使用 Redis 的 RESP 协议
 
 ## 编译
 
@@ -11,7 +11,7 @@
 | `gcc`、`make` | 编译 | 必需 |
 | `liburing-dev` | io_uring 版网络层（`NET_SRC=src/net/proactor.c`） | 只有用 io_uring 时需要；默认的 epoll 版不需要 |
 | `libhiredis-dev` | RESP 测试 `out/test_resp`（Redis 官方 C 客户端） | 只有跑这个测试时需要 |
-| `redis-tools` | `redis-cli`、`redis-benchmark`，手动操作和压测 | 可选 |
+| `redis-tools` | `redis-cli`，手动操作和压测 | 可选 |
 
 Ubuntu / Debian 上安装：
 
