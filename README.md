@@ -38,7 +38,7 @@ make test                         # 单元测试：内存池、哈希表、数�
 
 所有设置都在配置文件里，命令行只能用 `--config` 指定文件。程序里没有内置默认值，除了 `role`（以及只给从节点用的 `master-ip` / `master-port`），每一项都必须写在配置文件里。配置文件按用途分成几组：
 - **server**：`host-ip` 是监听地址（`0.0.0.0` 表示所有网卡）；`port` 是监听端口。
-- **replication**：`role` 取 `master` 或 `replica`，不写时为 `master`。从节点还必须填 `master-ip` 和 `master-port`，主节点不能填这两项。
+- **role**: 取 `master` 或 `replica`，不写时为 `master`。从节点还必须填 `master-ip` 和 `master-port`，主节点不能填这两项。
 - **persistence**：`persistence` 选择持久化方式：`snapshot` 或 `aof`。
 - **memory pool**：每个引擎有自己的内存池，四个池都使用同样的总大小 `mempool-size` 和块大小 `mempool-block-size`。
 - **limits**：`max-key-size` / `max-value-size` 是客户端能写入的最大 key / value（字节，支持 k / m / g）。只检查客户端的新写入；从文件加载的数据、从节点收到的主节点写命令都不检查。
