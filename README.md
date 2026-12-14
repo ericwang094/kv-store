@@ -4,21 +4,13 @@
 
 ## 编译
 
-### 下载代码
-
-协程库 [NtyCo](https://github.com/wangbojing/NtyCo) 是一个 git submodule，放在 `deps/ntyco`，克隆时要一起下载：
+### submodule
 
 ```bash
 git clone --recurse-submodules git@gitlab.0voice.com:yongqiwang/kv-store.git
-```
-
-如果已经克隆过，`deps/ntyco` 是空目录，在仓库里执行：
-
-```bash
 git submodule update --init
 ```
 
-NtyCo 不需要单独编译，`make all` 会把它一起编译进 `out/kvstore`。
 
 ### 依赖
 
