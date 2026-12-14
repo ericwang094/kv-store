@@ -1,5 +1,5 @@
 -Isrc
 -Itests
--Ideps/ntyco
+-Ideps/ntyco/core
 -Wall
 -Wextra

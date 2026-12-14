@@ -9,10 +9,11 @@ NET_SRC ?= src/net/ntyco.c
 # liburing: persistence/uring_file.c writes files with it, and proactor.c uses it for sockets
 LIBS = -luring
 
-# the coroutine library, only for ntyco.c: upstream's code, unchanged (see deps/ntyco/README.md)
+# the coroutine library, only for ntyco.c: upstream's code as a git submodule, never change it.
+# If deps/ntyco is empty: git submodule update --init
 ifneq ($(findstring ntyco,$(NET_SRC)),)
-NTYCO_OBJ = $(patsubst deps/ntyco/%.c,out/ntyco/%.o,$(wildcard deps/ntyco/*.c))
-NET_FLAGS = -isystem deps/ntyco
+NTYCO_OBJ = $(patsubst deps/ntyco/core/%.c,out/ntyco/%.o,$(wildcard deps/ntyco/core/*.c))
+NET_FLAGS = -isystem deps/ntyco/core
 LIBS     += -lpthread -ldl
 endif
 
@@ -35,7 +36,7 @@ out/kvstore: $(SERVER_SRC) $(ENGINE_SRC) $(SERVER_HDR) $(ENGINE_HDR) $(NTYCO_OBJ
 
 # -w: no warnings for code that is not ours. Keep -O0 and never add -DNDEBUG: with optimization
 # NtyCo may save a coroutine's stack incompletely, and some of its asserts do necessary work
-out/ntyco/%.o: deps/ntyco/%.c $(wildcard deps/ntyco/*.h)
+out/ntyco/%.o: deps/ntyco/core/%.c $(wildcard deps/ntyco/core/*.h)
 	@mkdir -p out/ntyco
 	$(CC) -g -O0 -w -c $< -o $@
 
