@@ -4,6 +4,14 @@
 
 ## 编译
 
+### submodule
+
+```bash
+git clone --recurse-submodules git@gitlab.0voice.com:yongqiwang/kv-store.git
+git submodule update --init
+```
+
+
 ### 依赖
 
 | 依赖 | 用途 | 是否必需 |

@@ -1,0 +1,3 @@
+[submodule "deps/ntyco"]
+	path = deps/ntyco
+	url = https://github.com/wangbojing/NtyCo.git
