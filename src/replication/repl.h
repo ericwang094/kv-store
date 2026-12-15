@@ -3,7 +3,7 @@
 
 #include <stddef.h>
 
-// master side: the snapshot written for a SYNC (kept apart from dump.kvs).
+// master side: the snapshot written for a SYNC (kept apart from dbfilename), inside config "dir".
 // replica side: where the received snapshot is stored before loading it.
 #define KVS_REPL_SNAPSHOT_PATH "repl.kvs"
 
@@ -14,7 +14,7 @@
 /**
  * master side, run for the SYNC command on connection fd:
  * take a snapshot, queue "FULLSYNC <len>\r\n" + snapshot bytes to fd and mark it a replica.
- * Local persistence (dump.kvs / append.aof) is not touched; the snapshot format is only the
+ * Local persistence (dbfilename / appendfilename) is not touched; the snapshot format is only the
  * transfer format here, used in both persistence modes.
  * 0 ok, < 0 error (nothing queued)
  */
@@ -30,7 +30,7 @@ void kvs_repl_propagate(const char *cmd, const char *key, size_t klen, const cha
 /**
  * replica side, blocking, run at startup on empty engines:
  * connect to the master, SYNC, receive the snapshot into repl.kvs and load it.
- * Local persistence (dump.kvs / append.aof) is not touched: the caller decides.
+ * Local persistence (dbfilename / appendfilename) is not touched: the caller decides.
  * Returns the connection to the master (for the network layer), < 0 on error.
  */
 int kvs_repl_replicaof(const char *host, int port);

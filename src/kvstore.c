@@ -1,3 +1,5 @@
+#include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -147,8 +149,8 @@ int kvs_filter_protocol(const struct resp_cmd *cmd, struct kvs_buf *out) {
 
     int ret = 0;
     switch (c->op) {
-        // SET / DEL / MOD: kvs_aof_append writes only in aof mode (in snapshot mode the AOF is
-        // never opened, and appending to an unopened AOF does nothing)
+        // SET / DEL / MOD: kvs_aof_append writes only in aof mode (in snapshot and none mode the
+        // AOF is never opened, and appending to an unopened AOF does nothing)
         case KVS_OP_SET:
             ret = kvs_engine_set(eng, key, klen, value, vlen);
 
@@ -195,11 +197,12 @@ int kvs_filter_protocol(const struct resp_cmd *cmd, struct kvs_buf *out) {
         case KVS_OP_EXIST:
             return resp_add_int(out, kvs_engine_exist(eng, key, klen) == 0 ? 1 : 0);
         case KVS_OP_SAVE:
-            // only snapshot mode has SAVE; in aof mode every write is already on disk
-            if (g_cfg.persistence != KVS_PERSIST_SNAPSHOT) {
-                return resp_add_error(out, "ERR SAVE is not available in aof mode");
+            // only snapshot mode has SAVE; in aof mode every write is already on disk, and
+            // none mode never writes a file
+            if (g_cfg.persist.mode != KVS_PERSIST_SNAPSHOT) {
+                return resp_add_error(out, "ERR SAVE is not available in %s mode", kvs_persist_name(g_cfg.persist.mode));
             }
-            if (kvs_snapshot_save(KVS_SNAPSHOT_PATH) != 0) {
+            if (kvs_snapshot_save(g_cfg.persist.dbfilename) != 0) {
                 return resp_add_error(out, "ERR snapshot save failed");
             }
             return resp_add_status(out, "OK");
@@ -299,11 +302,42 @@ static void kvs_shutdown(void) {
     kvs_engine_destroy(); // also destroys the engines' pools
 }
 
-// persistence (config "persistence"), each mode touches only its own file:
-//   snapshot: master loads dump.kvs; only SAVE writes it
-//   aof:      master replays append.aof, then opens it so every write is appended
-// replica: skips the local files (the master's snapshot replaces them anyway) and never opens
-//          the AOF; after the full sync, snapshot mode saves the synced data to dump.kvs
+// master startup: load what the persistence mode keeps on disk. 0 ok, -1 refuse to start (printed)
+static int load_local_data(void) {
+    int ret;
+    switch ((enum kvs_persist_mode)g_cfg.persist.mode) {
+        case KVS_PERSIST_SNAPSHOT:
+            ret = kvs_snapshot_load(g_cfg.persist.dbfilename);
+            if (ret < 0) {
+                printf("refuse to start: %s is corrupt or unreadable\n", g_cfg.persist.dbfilename);
+                return -1;
+            }
+            if (ret == 1) {
+                printf("No snapshot found, start with empty store.\n");
+            }
+            return 0;
+        case KVS_PERSIST_AOF:
+            // replay must happen before kvs_aof_open, and goes straight to the engine,
+            // so replayed operations are not appended to the log again
+            if (kvs_aof_load(g_cfg.persist.appendfilename) < 0) {
+                printf("refuse to start: %s is corrupt or unreadable\n", g_cfg.persist.appendfilename);
+                return -1;
+            }
+            if (kvs_aof_open(g_cfg.persist.appendfilename) != 0) {
+                printf("refuse to start: cannot open %s\n", g_cfg.persist.appendfilename);
+                return -1;
+            }
+            return 0;
+        case KVS_PERSIST_NONE:
+            printf("persistence none: start with an empty store\n");
+            return 0;
+        case KVS_PERSIST_END: // not a mode
+            break;
+    }
+    printf("refuse to start: unknown persistence mode %d\n", g_cfg.persist.mode);
+    return -1;
+}
+
 int main(int argc, char *argv[]) {
     // everything else (listen address, port, role, master) comes from the config file
     const char *config_path = NULL;
@@ -320,6 +354,15 @@ int main(int argc, char *argv[]) {
         return -1;
     }
 
+    if (chdir(g_cfg.persist.dir) != 0) {
+        printf("refuse to start: cannot use dir '%s': %s\n", g_cfg.persist.dir, strerror(errno));
+        return -1;
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == NULL) {
+        snprintf(cwd, sizeof(cwd), "%s", g_cfg.persist.dir);
+    }
+
     const char    *host_ip     = g_cfg.server.host_ip;
     unsigned short port        = g_cfg.server.port;
     int            is_replica  = g_cfg.repl.role == KVS_ROLE_REPLICA;
@@ -332,7 +375,12 @@ int main(int argc, char *argv[]) {
     } else {
         printf("config: role master\n");
     }
-    printf("config: persistence %s\n", kvs_persist_name(g_cfg.persistence));
+    if (g_cfg.persist.mode == KVS_PERSIST_NONE) {
+        printf("config: persistence none, dir %s\n", cwd); // the file names may be unset
+    } else {
+        printf("config: persistence %s, dir %s, dbfilename %s, appendfilename %s\n",
+               kvs_persist_name(g_cfg.persist.mode), cwd, g_cfg.persist.dbfilename, g_cfg.persist.appendfilename);
+    }
     printf("config: mempool-size %zu, mempool-block-size %zu (each engine)\n", g_cfg.pool.mempool_size,
            g_cfg.pool.mempool_block_size);
     printf("config: max-key-size %zu, max-value-size %zu\n", g_cfg.limit.max_key_size,
@@ -352,37 +400,9 @@ int main(int argc, char *argv[]) {
             kvs_shutdown();
             return -1;
         }
-        // like SAVE: dump.kvs now holds the master's data
-        if (g_cfg.persistence == KVS_PERSIST_SNAPSHOT && kvs_snapshot_save(KVS_SNAPSHOT_PATH) != 0) {
-            printf("refuse to start: cannot save the synced data to %s\n", KVS_SNAPSHOT_PATH);
-            close(master_fd);
-            kvs_shutdown();
-            return -1;
-        }
-    } else if (g_cfg.persistence == KVS_PERSIST_SNAPSHOT) {
-        ret = kvs_snapshot_load(KVS_SNAPSHOT_PATH);
-        if (ret < 0) {
-            printf("refuse to start: %s is corrupt or unreadable\n", KVS_SNAPSHOT_PATH);
-            kvs_shutdown();
-            return -1;
-        }
-        if (ret == 1) {
-            printf("No snapshot found, start with empty store.\n");
-        }
-    } else {
-        // replay must happen before kvs_aof_open, and goes straight to the engine,
-        // so replayed operations are not appended to the log again
-        ret = kvs_aof_load(KVS_AOF_PATH);
-        if (ret < 0) {
-            printf("refuse to start: %s is corrupt or unreadable\n", KVS_AOF_PATH);
-            kvs_shutdown();
-            return -1;
-        }
-        if (kvs_aof_open(KVS_AOF_PATH) != 0) {
-            printf("refuse to start: cannot open %s\n", KVS_AOF_PATH);
-            kvs_shutdown();
-            return -1;
-        }
+    } else if (load_local_data() != 0) {
+        kvs_shutdown();
+        return -1;
     }
 
     // reactor (epoll) or proactor (io_uring), chosen by NET_SRC in the Makefile

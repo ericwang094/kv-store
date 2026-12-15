@@ -41,13 +41,18 @@ make test                         # 单元测试：内存池、哈希表、数�
 ./out/kvstore [--config <file>]                  # 不带参数时读取当前目录下的 kvstore.conf
 
 ./out/kvstore                                   # 主节点：kvstore.conf，端口 9000
+mkdir -p replica-data                           # 从节点的 dir，只需要建一次
 ./out/kvstore --config kvstore-replica.conf     # 从节点：端口 9001，跟随 127.0.0.1:9000
 ```
 
 所有设置都在配置文件里，命令行只能用 `--config` 指定文件。程序里没有内置默认值，除了 `role`（以及只给从节点用的 `master-ip` / `master-port`），每一项都必须写在配置文件里。配置文件按用途分成几组：
 - **server**：`host-ip` 是监听地址（`0.0.0.0` 表示所有网卡）；`port` 是监听端口。
 - **role**: 取 `master` 或 `replica`，不写时为 `master`。从节点还必须填 `master-ip` 和 `master-port`，主节点不能填这两项。
-- **persistence**：`persistence` 选择持久化方式：`snapshot` 或 `aof`。
+- **persistence**：`persistence` 选择持久化方式：`snapshot`、`aof` 或 `none`（不做任何持久化，每次启动都是空库，`dir` 里已有的文件不读也不删）。持久化文件的位置和名字和 Redis 用同样的配置项：
+  - `dir`：持久化文件所在的目录，相对路径从启动服务器的目录算起。服务器启动时会切换到这个目录，目录不存在就拒绝启动，不会自动创建。主从全量同步用的临时文件 `repl.kvs` 也放在这里。
+  - `dbfilename`：snapshot 的文件名，例如 `dump.kvs`。
+  - `appendfilename`：AOF 的文件名，例如 `append.aof`。
+  - `snapshot` 和 `aof` 模式下两个文件名都必须填写（不管用哪一种，方便切换），`none` 模式下可以不填；`dir` 在所有模式下都必填。文件名不能带 `/`。同一台机器上的主从节点要用不同的 `dir`，`kvstore-replica.conf` 用的是 `./replica-data`，第一次启动前要先 `mkdir replica-data`。
 - **memory pool**：每个引擎有自己的内存池，四个池都使用同样的总大小 `mempool-size` 和块大小 `mempool-block-size`。
 - **limits**：`max-key-size` / `max-value-size` 是客户端能写入的最大 key / value（字节，支持 k / m / g）。只检查客户端的新写入；从文件加载的数据、从节点收到的主节点写命令都不检查。
 
@@ -60,7 +65,7 @@ make test                         # 单元测试：内存池、哈希表、数�
 | 红黑树 | `RBSET` `RBGET` `RBDEL` `RBMOD` `RBEXIST` |
 | 跳表 | `SSET` `SGET` `SDEL` `SMOD` `SEXIST` |
 
-`SAVE`（保存快照）作用于全部引擎，只在 `persistence snapshot` 模式下可用。
+`SAVE`（保存快照）作用于全部引擎，只在 `persistence snapshot` 模式下可用（aof / none 下会被拒绝）。
 
 ## 客户端链接
 
@@ -91,9 +96,9 @@ diff tests/fixtures/big_file.md out.md
 
 - **存储引擎**：数组、红黑树、哈希表、跳表四种实现，同时运行在一个服务里，通过统一的 ops 表分发，用命令前缀（`A` / `H` / `RB` / `S`）选择。
 - **内存池**：定长内存池，每个引擎一个独立的池，key、value 和引擎节点都从所属引擎的池里分配，超过块大小的分配回退到 `malloc`。
-- **持久化**：两种互相独立的方式，在配置文件里用 `persistence` 二选一。`snapshot`：`SAVE` 把全部数据写成快照 `dump.kvs`，启动时加载它；`aof`：每条写命令追加并 fsync 到 `append.aof`，启动时重放它，此模式下没有 `SAVE`。两种文件都记录每条数据所属的引擎。
+- **持久化**：三种互相独立的方式，在配置文件里用 `persistence` 三选一。`snapshot`：`SAVE` 把全部数据写成快照 `dbfilename`，启动时加载它；`aof`：每条写命令追加并 fsync 到 `appendfilename`，启动时重放它，此模式下没有 `SAVE`。两种文件都放在 `dir` 里，都记录每条数据所属的引擎；`none`：不读也不写任何文件，适合压测或纯缓存。
 - **多指令**：一次发送多条命令（pipeline），服务器逐条执行并按顺序返回结果。
-- **主从同步**：从节点启动后先全量同步主节点快照，之后实时接收主节点的写命令；从节点只读。
+- **主从同步**：从节点启动后先全量同步主节点快照，之后实时接收主节点的写命令；从节点只读。从节点不管 `persistence` 是哪种模式，都不加载也不保存 `dbfilename` / `appendfilename`，每次启动的数据都来自主节点。
 - **RESP 协议 / 特殊字符 / 大 key 大 value**：请求按 RESP 解析（兼容 inline），key 和 value 在引擎、持久化文件和主从同步里都按"指针 + 长度"处理，可以包含任意字节。每个连接的读写缓冲按需增长，空闲时释放，大小上限由 `max-key-size` / `max-value-size` 决定。
 
 ## 性能（QPS）

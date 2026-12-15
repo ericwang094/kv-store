@@ -102,6 +102,7 @@ static int check_repl(const char *path) {
 static const char *persist_names[KVS_PERSIST_END] = {
     [KVS_PERSIST_SNAPSHOT] = "snapshot",
     [KVS_PERSIST_AOF]      = "aof",
+    [KVS_PERSIST_NONE]     = "none",
 };
 
 const char *kvs_persist_name(int mode) {
@@ -111,10 +112,57 @@ const char *kvs_persist_name(int mode) {
 static int apply_persistence(const char *path, int lineno, const char *value) {
     int mode = name_index(persist_names, KVS_PERSIST_END, value);
     if (mode < 0) {
-        fprintf(stderr, LINE_FMT "bad persistence '%s' (want snapshot or aof)\n", path, lineno, value);
+        fprintf(stderr, LINE_FMT "bad persistence '%s' (want snapshot, aof or none)\n", path, lineno, value);
         return -1;
     }
-    g_cfg.persistence = mode;
+    g_cfg.persist.mode = mode;
+    return 0;
+}
+
+static int apply_dir(const char *path, int lineno, const char *value) {
+    if (strlen(value) >= sizeof(g_cfg.persist.dir)) {
+        fprintf(stderr, LINE_FMT "dir is too long\n", path, lineno);
+        return -1;
+    }
+    // whether it exists is checked at startup, when the server chdir()s into it
+    snprintf(g_cfg.persist.dir, sizeof(g_cfg.persist.dir), "%s", value);
+    return 0;
+}
+
+// a file name inside dir: no '/' (dir alone says where the files are), not "." or ".."
+static int apply_file_name(const char *path, int lineno, const char *setting, const char *value, char *out,
+                           size_t size) {
+    if (strchr(value, '/') != NULL || strcmp(value, ".") == 0 || strcmp(value, "..") == 0) {
+        fprintf(stderr, LINE_FMT "bad %s '%s' (a file name in dir, without '/')\n", path, lineno, setting, value);
+        return -1;
+    }
+    if (strlen(value) >= size) {
+        fprintf(stderr, LINE_FMT "%s is too long\n", path, lineno, setting);
+        return -1;
+    }
+    snprintf(out, size, "%s", value);
+    return 0;
+}
+
+static int apply_dbfilename(const char *path, int lineno, const char *value) {
+    return apply_file_name(path, lineno, "dbfilename", value, g_cfg.persist.dbfilename,
+                           sizeof(g_cfg.persist.dbfilename));
+}
+
+static int apply_appendfilename(const char *path, int lineno, const char *value) {
+    return apply_file_name(path, lineno, "appendfilename", value, g_cfg.persist.appendfilename,
+                           sizeof(g_cfg.persist.appendfilename));
+}
+
+// snapshot and aof need both file names (whichever mode is used, so switching it is one line);
+// none uses neither. The parser never gives an empty value, so "" means the line was missing
+static int check_persist(const char *path) {
+    if (g_cfg.persist.mode != KVS_PERSIST_NONE &&
+        (g_cfg.persist.dbfilename[0] == '\0' || g_cfg.persist.appendfilename[0] == '\0')) {
+        fprintf(stderr, "config: %s: persistence %s needs dbfilename and appendfilename\n", path,
+                kvs_persist_name(g_cfg.persist.mode));
+        return -1;
+    }
     return 0;
 }
 
@@ -188,6 +236,9 @@ static const struct kvs_setting settings[] = {
     {"master-ip",          apply_master_ip,          0}, // role replica only (check_repl)
     {"master-port",        apply_master_port,        0}, // role replica only (check_repl)
     {"persistence",        apply_persistence,        1},
+    {"dir",                apply_dir,                1},
+    {"dbfilename",         apply_dbfilename,         0}, // required unless persistence is none (check_persist)
+    {"appendfilename",     apply_appendfilename,     0}, // required unless persistence is none (check_persist)
     {"mempool-size",       apply_mempool_size,       1},
     {"mempool-block-size", apply_mempool_block_size, 1},
     {"max-key-size",       apply_max_key_size,       1},
@@ -226,7 +277,7 @@ static int check_required(const char *path) {
 
 // once the whole file is read: required settings, then the rules that involve more than one
 static int check(const char *path) {
-    if (check_required(path) != 0 || check_repl(path) != 0 || check_pool(path) != 0) {
+    if (check_required(path) != 0 || check_repl(path) != 0 || check_persist(path) != 0 || check_pool(path) != 0) {
         return -1;
     }
     return 0;
@@ -239,7 +290,7 @@ int kvs_config_load(const char *path) {
         return -1;
     }
 
-    char line[256];
+    char line[2048];
     int  lineno = 0;
     int  ret    = 0;
     while (ret == 0 && fgets(line, sizeof(line), fp) != NULL) {
@@ -250,8 +301,8 @@ int kvs_config_load(const char *path) {
             *comment = '\0';
         }
 
-        char name[64], value[64], extra[2];
-        int  n = sscanf(line, " %63s %63s %1s", name, value, extra);
+        char name[64], value[1024], extra[2]; // value: room for a dir path
+        int  n = sscanf(line, " %63s %1023s %1s", name, value, extra);
         if (n <= 0) {
             continue; // blank line or comment
         }
