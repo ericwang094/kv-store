@@ -43,7 +43,6 @@ void kvs_map_close(struct kvs_map *m);
 int kvs_snapshot_load(const char *path);
 
 
-#define KVS_SNAPSHOT_PATH "dump.kvs"
 #define KVS_SNAPSHOT_MAGIC "KVS1"
 #define KVS_SNAPSHOT_VERSION 2
 
@@ -60,7 +59,6 @@ int kvs_snapshot_save(const char *path);
  * engine is KVS_ENGINE_xxx (kv_engine/engine.h). Version 1 files (no engine byte) are refused.
  */
 
-#define KVS_AOF_PATH "append.aof"
 #define KVS_AOF_MAGIC "KAOF"
 #define KVS_AOF_VERSION 2
 #define KVS_AOF_HEADER_SIZE 5  // magic(4) + version(1)
