@@ -32,11 +32,14 @@ void kvs_map_close(struct kvs_map *m);
 // ------- SNAPSHOT -----
 
 /**
-* Format of the snapshot file (version 2)
-* [magic "KVS1"][version u8][count u32]
-*  [engine u8][klen u32][key bytes][vlen u32][value bytes]   x count, all engines
-* [checksum u32]   crc of every record byte (engine .. value)
-* engine is KVS_ENGINE_xxx (kv_engine/engine.h). Version 1 files (no engine byte) are refused.
+* Format of the snapshot file (version 3)
+* [magic "KVS1"][version u8]
+* [engine u8]                                     one section per engine, in engine order
+*    [klen u32][key bytes][vlen u32][value bytes]  every record of that engine (no engine byte)
+*    [0xFFFFFFFF]                                  section end: read where the next klen would be
+* ... the other engines' sections
+* [0xFF]                                          EOF
+* [checksum u32]   crc of every byte from the magic to the EOF byte
 */
 
 // 0 replayed, 1 file does not exist <0 error
@@ -44,7 +47,9 @@ int kvs_snapshot_load(const char *path);
 
 
 #define KVS_SNAPSHOT_MAGIC "KVS1"
-#define KVS_SNAPSHOT_VERSION 2
+#define KVS_SNAPSHOT_VERSION 3
+#define KVS_SNAPSHOT_SECTION_END 0xFFFFFFFFu
+#define KVS_SNAPSHOT_EOF 0xFF
 
 // 0 success, < 0 error
 int kvs_snapshot_save(const char *path);

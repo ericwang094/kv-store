@@ -21,19 +21,26 @@
 #define H KVS_ENGINE_HASH
 
 /*
- * Layout of the snapshot holding only name -> eric and age -> 18 (hash engine):
- *   0  magic "KVS1"      4  version      5  count
- *   9  first record: engine(1) klen(4) key vlen(4) value
- *  40  crc                               44 end of file
+ * Layout of the snapshot holding only name -> eric and age -> 18 (hash engine, number 1):
+ *   0  magic "KVS1"      4  version
+ *   5  array section:    engine 0, section end FFFFFFFF
+ *  10  hash section:     engine 1
+ *  11    first record:   klen(4) key vlen(4) value, then the second record
+ *  40    section end FFFFFFFF
+ *  44  rbtree section    49  skiplist section (each: engine byte + section end)
+ *  54  EOF 0xFF          55  crc            59 end of file
  * Records come out in bucket order, so a test may only assume that the
- * first record starts at 9 and its key starts at 14.
+ * first record starts at 11 and its key starts at 15.
  */
-#define TWO_KEYS_SIZE 44
+#define TWO_KEYS_SIZE 59
 #define OFF_VERSION 4
-#define OFF_COUNT 5
-#define OFF_FIRST_ENGINE 9
-#define OFF_FIRST_KLEN 10
-#define OFF_FIRST_KEY 14
+#define OFF_ARRAY_SECTION 5
+#define OFF_HASH_SECTION 10
+#define OFF_FIRST_KLEN 11
+#define OFF_FIRST_KEY 15
+#define OFF_HASH_END 40
+#define OFF_EOF 54
+#define EMPTY_SIZE 30 // header 5 + 4 sections x 5 + EOF 1 + crc 4
 
 static void setup(void) {
     // every engine gets its own 1 MB pool with 32-byte blocks:
@@ -138,7 +145,7 @@ static void make_two_key_snapshot(void) {
 
 static void test_save_byte_layout(void) {
     // one record, so the order is fixed and the whole file can be compared.
-    // The crc is the standard CRC32 (python: zlib.crc32) of bytes 9..20.
+    // The crc is the standard CRC32 (python: zlib.crc32) of bytes 0..35: magic to EOF.
     clean_files();
     setup();
     assert(kvs_engine_set(H, S("k"), S("v")) == 0);
@@ -146,14 +153,21 @@ static void test_save_byte_layout(void) {
 
     const unsigned char expected[] = {
         'K', 'V', 'S', '1',     // magic
-        0x02,                   // version
-        0x01, 0x00, 0x00, 0x00, // count = 1 (filled in after the traversal)
-        0x01,                   // engine = KVS_ENGINE_HASH
-        0x01, 0x00, 0x00, 0x00, // klen = 1
+        0x03,                   // version
+        0x00,                   // array section (KVS_ENGINE_ARRAY) ...
+        0xff, 0xff, 0xff, 0xff, // ... empty: its section end right away
+        0x01,                   // hash section (KVS_ENGINE_HASH)
+        0x01, 0x00, 0x00, 0x00, // klen = 1 (no engine byte in a record)
         'k',                    //
         0x01, 0x00, 0x00, 0x00, // vlen = 1
         'v',                    //
-        0x32, 0x07, 0xfe, 0xa3, // crc32 = 0xa3fe0732, little-endian
+        0xff, 0xff, 0xff, 0xff, // hash section end
+        0x02,                   // rbtree section
+        0xff, 0xff, 0xff, 0xff, //
+        0x03,                   // skiplist section
+        0xff, 0xff, 0xff, 0xff, //
+        0xff,                   // EOF
+        0x49, 0x70, 0xcb, 0x2d, // crc32 = 0x2dcb7049, little-endian
     };
     unsigned char got[64];
     assert(read_file(PATH, got, sizeof(got)) == (long)sizeof(expected));
@@ -245,7 +259,7 @@ static void test_roundtrip_empty_store(void) {
     clean_files();
     setup();
     assert(kvs_snapshot_save(PATH) == 0);
-    assert(file_size(PATH) == 13); // header 9 + crc 4, no records
+    assert(file_size(PATH) == EMPTY_SIZE); // four empty sections, EOF and crc
 
     restart();
     assert(kvs_snapshot_load(PATH) == 0);
@@ -342,17 +356,31 @@ static void test_load_corrupt_files(void) {
     patch_file(0, "X", 1);
     expect_load_fails("bad magic");
 
+    // only version 3 is loaded: older formats (1: no engine byte, 2: a count and an engine byte
+    // per record) and unknown newer ones are refused
     make_two_key_snapshot();
-    patch_file(OFF_VERSION, "\x01", 1); // the old format, without engine bytes
+    patch_file(OFF_VERSION, "\x01", 1);
     expect_load_fails("version 1");
 
     make_two_key_snapshot();
-    patch_file(OFF_VERSION, "\x03", 1);
-    expect_load_fails("unsupported version");
+    patch_file(OFF_VERSION, "\x02", 1);
+    expect_load_fails("version 2");
 
     make_two_key_snapshot();
-    patch_file(OFF_FIRST_ENGINE, "\x09", 1); // no such engine
+    patch_file(OFF_VERSION, "\x04", 1);
+    expect_load_fails("version 4");
+
+    make_two_key_snapshot();
+    patch_file(OFF_HASH_SECTION, "\x09", 1); // no such engine
     expect_load_fails("bad engine byte");
+
+    make_two_key_snapshot();
+    patch_file(OFF_EOF, "\x07", 1); // EOF byte replaced by something that is not an engine
+    expect_load_fails("bad EOF byte");
+
+    make_two_key_snapshot();
+    patch_file(OFF_HASH_END, "\x00", 1); // section end -> a klen: reads on into the next sections
+    expect_load_fails("broken section end");
 
     make_two_key_snapshot();
     patch_file(OFF_FIRST_KEY + 1, "#", 1); // one byte inside a key
@@ -363,12 +391,8 @@ static void test_load_corrupt_files(void) {
     expect_load_fails("flipped crc byte");
 
     make_two_key_snapshot();
-    patch_file(OFF_COUNT, "\x01", 1); // count 2 -> 1
-    expect_load_fails("count too small");
-
-    make_two_key_snapshot();
-    patch_file(OFF_COUNT, "\x03", 1); // count 2 -> 3
-    expect_load_fails("count too large");
+    patch_file(OFF_ARRAY_SECTION, "\x02", 1); // header bytes are covered by the crc too
+    expect_load_fails("section byte changed (crc)");
 
     make_two_key_snapshot();
     patch_file(OFF_FIRST_KLEN, "\xff\xff\xff\x7f", 4); // klen ~ 2GB
@@ -383,7 +407,15 @@ static void test_load_corrupt_files(void) {
     expect_load_fails("truncated inside a record");
 
     make_two_key_snapshot();
-    assert(truncate(PATH, 7) == 0);
+    assert(truncate(PATH, OFF_HASH_END + 2) == 0);
+    expect_load_fails("truncated inside a section end");
+
+    make_two_key_snapshot();
+    assert(truncate(PATH, OFF_EOF) == 0);
+    expect_load_fails("no EOF");
+
+    make_two_key_snapshot();
+    assert(truncate(PATH, 3) == 0);
     expect_load_fails("truncated header");
 
     make_two_key_snapshot();
