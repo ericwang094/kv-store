@@ -18,6 +18,13 @@
 // however much data there is. Only one save runs at a time, so one buffer is enough
 static char g_save_buf[KVS_SNAPSHOT_BUF_SIZE];
 
+// config "snapshot-checksum": 1 = write the crc and check it on load; 0 = write 0, check nothing
+static int g_checksum = 1;
+
+void kvs_snapshot_set_checksum(int on) {
+    g_checksum = on;
+}
+
 typedef struct snapshot_ctx_s {
     int fd;
     size_t used;      // bytes waiting in g_save_buf
@@ -33,9 +40,11 @@ static int flush_buf(snapshot_ctx_t *ctx) {
     return 0;
 }
 
-// write len bytes to the file (through g_save_buf) and add them to the crc
+// write len bytes to the file (through g_save_buf) and add them to the crc (only if it is written)
 static int write_bytes(snapshot_ctx_t *ctx, const void *data, size_t len) {
-    ctx->crc = crc32_update(ctx->crc, data, len);
+    if (g_checksum) {
+        ctx->crc = crc32_update(ctx->crc, data, len);
+    }
 
     if (len > sizeof(g_save_buf) - ctx->used && flush_buf(ctx) != 0) {
         return -1;
@@ -161,11 +170,13 @@ int kvs_snapshot_save(const char *path) {
         }
     }
 
-    // EOF, then the crc of every byte before it (the crc is not part of its own crc)
+    // EOF
     uint8_t eof = KVS_SNAPSHOT_EOF;
     if (write_bytes(&ctx, &eof, sizeof(eof)) != 0) {
         return snapshot_save_fail(fd, tmp);
     }
+
+    // checksum
     uint32_t crc = ctx.crc;
     if (write_bytes(&ctx, &crc, sizeof(crc)) != 0 || flush_buf(&ctx) != 0 || kvs_uring_fsync(fd) != 0) {
         return snapshot_save_fail(fd, tmp);
@@ -257,14 +268,19 @@ int kvs_snapshot_load(const char *path) {
         }
     }
 
-    // crc of every byte from the magic to the EOF byte
+    // crc of every byte from the magic to the EOF byte. Like Redis: not checked with
+    // snapshot-checksum no, nor when the file holds 0 (it was saved with snapshot-checksum no)
     size_t crc_offset = m.pos;
     uint32_t crc_in_file;
     if (take_u32(&m, &crc_in_file) < 0) {
         return snapshot_load_fail(&m, "missing crc");
     }
-    if (crc32_update(0, m.data, crc_offset) != crc_in_file) {
-        return snapshot_load_fail(&m, "crc mismatch, file is corrupt");
+    if (g_checksum) {
+        if (crc_in_file == 0) {
+            fprintf(stderr, "snapshot: %s was saved with snapshot-checksum no, crc not checked\n", path);
+        } else if (crc32_update(0, m.data, crc_offset) != crc_in_file) {
+            return snapshot_load_fail(&m, "crc mismatch, file is corrupt");
+        }
     }
     if (m.pos != m.len) {
         return snapshot_load_fail(&m, "trailing bytes after crc");

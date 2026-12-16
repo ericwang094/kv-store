@@ -39,7 +39,7 @@ void kvs_map_close(struct kvs_map *m);
 *    [0xFFFFFFFF]                                  section end: read where the next klen would be
 * ... the other engines' sections
 * [0xFF]                                          EOF
-* [checksum u32]   crc of every byte from the magic to the EOF byte
+* [checksum u32]   crc of every byte from the magic to the EOF byte; 0 = saved without a checksum
 */
 
 // 0 replayed, 1 file does not exist <0 error
@@ -53,6 +53,11 @@ int kvs_snapshot_load(const char *path);
 
 // 0 success, < 0 error
 int kvs_snapshot_save(const char *path);
+
+// config "snapshot-checksum" (Redis: rdbchecksum); call before any save or load, default on.
+//   on:  save writes the crc; load checks it, except a crc of 0 (saved with it off: a warning)
+//   off: save writes 0 (and skips computing it); load checks nothing
+void kvs_snapshot_set_checksum(int on);
 
 // 0 loaded, 1 file does not exist (fresh start), < 0 corrupt / io err
 

@@ -52,6 +52,7 @@ mkdir -p replica-data                           # 从节点的 dir，只需要�
   - `dir`：持久化文件所在的目录，相对路径从启动服务器的目录算起。服务器启动时会切换到这个目录，目录不存在就拒绝启动，不会自动创建。主从全量同步用的临时文件 `repl.kvs` 也放在这里。
   - `dbfilename`：snapshot 的文件名，例如 `dump.kvs`。
   - `appendfilename`：AOF 的文件名，例如 `append.aof`。
+  - `snapshot-checksum`：`yes` 或 `no`，对应 Redis 的 `rdbchecksum`，所有模式下都必填（主节点给从节点做全量同步时，不管哪种模式都会写快照）。`yes`：快照末尾写入整个文件的 CRC，加载时校验，不一致就拒绝启动；如果文件里的 CRC 是 0（用 `no` 保存的），只打印警告、不校验。`no`：CRC 写成 0，加载时不校验，保存更快，但发现不了文件损坏。
   - `snapshot` 和 `aof` 模式下两个文件名都必须填写（不管用哪一种，方便切换），`none` 模式下可以不填；`dir` 在所有模式下都必填。文件名不能带 `/`。同一台机器上的主从节点要用不同的 `dir`，`kvstore-replica.conf` 用的是 `./replica-data`，第一次启动前要先 `mkdir replica-data`。
 - **memory pool**：每个引擎有自己的内存池，四个池都使用同样的总大小 `mempool-size` 和块大小 `mempool-block-size`。
 - **limits**：`max-key-size` / `max-value-size` 是客户端能写入的最大 key / value（字节，支持 k / m / g）。只检查客户端的新写入；从文件加载的数据、从节点收到的主节点写命令都不检查。

@@ -427,6 +427,51 @@ static void test_load_corrupt_files(void) {
     expect_load_fails("trailing byte after crc");
 }
 
+/* ---------- snapshot-checksum ---------- */
+
+static uint32_t crc_in_file(void) {
+    unsigned char buf[64];
+    long          n = read_file(PATH, buf, sizeof(buf));
+    uint32_t      crc;
+    memcpy(&crc, buf + n - 4, 4);
+    return crc;
+}
+
+static void test_checksum_setting(void) {
+    printf("snapshot-checksum cases:\n");
+
+    // no: the crc is written as 0, and a damaged file still loads (nothing is checked)
+    kvs_snapshot_set_checksum(0);
+    make_two_key_snapshot();
+    assert(crc_in_file() == 0);
+    patch_file(OFF_FIRST_KEY + 1, "#", 1);
+    assert(kvs_snapshot_load(PATH) == 0);
+    assert(store_count() == 2);
+    teardown();
+
+    // yes, loading a file saved with no (crc 0): loaded with a warning, not checked
+    make_two_key_snapshot(); // still saved with no
+    kvs_snapshot_set_checksum(1);
+    printf("  expected warning: ");
+    fflush(stdout);
+    assert(kvs_snapshot_load(PATH) == 0);
+    assert(store_count() == 2);
+    teardown();
+
+    // yes: a real crc, and a damaged file fails; the same file loads once checking is off
+    make_two_key_snapshot();
+    assert(crc_in_file() != 0);
+    patch_file(OFF_FIRST_KEY + 1, "#", 1);
+    printf("  expected failure: ");
+    fflush(stdout);
+    assert(kvs_snapshot_load(PATH) < 0);
+    restart(); // the failed load already put records in the engines: the crc is checked last
+    kvs_snapshot_set_checksum(0);
+    assert(kvs_snapshot_load(PATH) == 0);
+    kvs_snapshot_set_checksum(1); // the default, for the other tests
+    teardown();
+}
+
 /* ---------- several engines ---------- */
 
 static void test_roundtrip_all_engines(void) {
@@ -639,6 +684,7 @@ int main(void) {
     test_load_bad_args();
     test_load_no_permission();
     test_load_corrupt_files();
+    test_checksum_setting();
     test_roundtrip_all_engines();
     test_aof_replay_all_engines();
     test_aof_load_refuses_bad_files();

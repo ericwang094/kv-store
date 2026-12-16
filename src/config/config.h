@@ -18,6 +18,7 @@
  *   dir                       ./data     # required: directory of the persistence files; must exist
  *   dbfilename                dump.kvs   # required unless persistence is none: snapshot file name in dir (no '/')
  *   appendfilename            append.aof # required unless persistence is none: AOF file name in dir (no '/')
+ *   snapshot-checksum         yes        # required: yes or no (Redis: rdbchecksum)
  *   mempool-size              10m        # required: size of each engine's pool
  *   mempool-block-size        128        # required
  *   max-key-size              1m         # required: largest key a client may write
@@ -61,6 +62,8 @@ struct kvs_persist_config {
     char dir[PATH_MAX];                // directory of the persistence files; the server chdir()s into it
     char dbfilename[NAME_MAX + 1];     // snapshot file name inside dir, no '/'; "" = not set (none only)
     char appendfilename[NAME_MAX + 1]; // AOF file name inside dir, no '/'; "" = not set (none only)
+    int  snapshot_checksum;            // 1: a snapshot gets a crc and is checked on load; 0: crc 0, not checked.
+                                       // Every mode: a master writes repl.kvs for a full sync in any mode
 };
 
 // one engine's memory pool; every engine gets a pool of this shape

@@ -4,7 +4,7 @@ CFLAGS = -Wall -Wextra -g -Isrc
 # network layer: src/net/ntyco.c (NtyCo coroutines, default), src/net/reactor.c (epoll) or
 # src/net/proactor.c (io_uring). Run make clean before switching:
 #   make clean && make all NET_SRC=src/net/reactor.c
-NET_SRC ?= src/net/ntyco.c
+NET_SRC ?= src/net/reactor.c
 
 # liburing: persistence/uring_file.c writes files with it, and proactor.c uses it for sockets
 LIBS = -luring

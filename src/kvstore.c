@@ -363,6 +363,8 @@ int main(int argc, char *argv[]) {
         snprintf(cwd, sizeof(cwd), "%s", g_cfg.persist.dir);
     }
 
+    kvs_snapshot_set_checksum(g_cfg.persist.snapshot_checksum);
+
     const char    *host_ip     = g_cfg.server.host_ip;
     unsigned short port        = g_cfg.server.port;
     int            is_replica  = g_cfg.repl.role == KVS_ROLE_REPLICA;
@@ -381,6 +383,7 @@ int main(int argc, char *argv[]) {
         printf("config: persistence %s, dir %s, dbfilename %s, appendfilename %s\n",
                kvs_persist_name(g_cfg.persist.mode), cwd, g_cfg.persist.dbfilename, g_cfg.persist.appendfilename);
     }
+    printf("config: snapshot-checksum %s\n", g_cfg.persist.snapshot_checksum ? "yes" : "no");
     printf("config: mempool-size %zu, mempool-block-size %zu (each engine)\n", g_cfg.pool.mempool_size,
            g_cfg.pool.mempool_block_size);
     printf("config: max-key-size %zu, max-value-size %zu\n", g_cfg.limit.max_key_size,

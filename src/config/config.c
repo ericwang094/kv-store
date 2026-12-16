@@ -154,6 +154,23 @@ static int apply_appendfilename(const char *path, int lineno, const char *value)
                            sizeof(g_cfg.persist.appendfilename));
 }
 
+// "yes" -> 1, "no" -> 0
+static int apply_yes_no(const char *path, int lineno, const char *setting, const char *value, int *out) {
+    if (strcmp(value, "yes") == 0) {
+        *out = 1;
+    } else if (strcmp(value, "no") == 0) {
+        *out = 0;
+    } else {
+        fprintf(stderr, LINE_FMT "bad %s '%s' (want yes or no)\n", path, lineno, setting, value);
+        return -1;
+    }
+    return 0;
+}
+
+static int apply_snapshot_checksum(const char *path, int lineno, const char *value) {
+    return apply_yes_no(path, lineno, "snapshot-checksum", value, &g_cfg.persist.snapshot_checksum);
+}
+
 // snapshot and aof need both file names (whichever mode is used, so switching it is one line);
 // none uses neither. The parser never gives an empty value, so "" means the line was missing
 static int check_persist(const char *path) {
@@ -239,6 +256,7 @@ static const struct kvs_setting settings[] = {
     {"dir",                apply_dir,                1},
     {"dbfilename",         apply_dbfilename,         0}, // required unless persistence is none (check_persist)
     {"appendfilename",     apply_appendfilename,     0}, // required unless persistence is none (check_persist)
+    {"snapshot-checksum",  apply_snapshot_checksum,  1},
     {"mempool-size",       apply_mempool_size,       1},
     {"mempool-block-size", apply_mempool_block_size, 1},
     {"max-key-size",       apply_max_key_size,       1},
