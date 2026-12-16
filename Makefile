@@ -18,9 +18,9 @@ LIBS     += -lpthread -ldl
 endif
 
 SERVER_SRC = src/kvstore.c src/mem_pool/mem_pool.c $(NET_SRC) src/persistence/snapshot.c src/persistence/aof.c src/persistence/persist_util.c src/persistence/uring_file.c src/replication/replication.c src/config/config.c \
-             src/protocol/resp.c src/common/kvs_buf.c
+             src/protocol/resp.c src/common/kvs_buf.c src/command/command.c
 SERVER_HDR = src/net/net.h src/mem_pool/mem_pool.h src/persistence/persist.h src/persistence/uring_file.h src/replication/repl.h src/config/config.h \
-             src/protocol/resp.h src/common/kvs_buf.h
+             src/protocol/resp.h src/common/kvs_buf.h src/command/command.h
 
 # all four engines in one server; the command prefix picks one (A / H / RB / S)
 ENGINE_SRC = src/kv_engine/engine.c src/kv_engine/kvs_array.c src/kv_engine/kvs_hash.c \

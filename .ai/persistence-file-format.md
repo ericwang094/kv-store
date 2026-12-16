@@ -71,10 +71,10 @@
   - `kvstore.c` 的 SET / MOD / DEL 三处改成传 `c->name`；
   - 删掉 `KVS_AOF_OP_*`、`KVS_AOF_MAGIC`、`KVS_AOF_VERSION`、`KVS_AOF_HEADER_SIZE`、`aof_record_t`、`aof_read_record`、`take_field`、`take_u32`，以及文件顶部的小端检查。
 - **`kvs_aof_open`：** 不再写文件头，只用 `O_APPEND | O_CREAT` 打开。`kvs_aof_reset` 改成截断到 0。
-- **读（`kvs_aof_load(path, int load_truncated, kvs_aof_apply_fn apply)`）：**
+- **读（`kvs_aof_load(path, int load_truncated)`）：**
   - 用 `kvs_map_open` 把整个文件 mmap 进来，循环调用 `resp_parse`（limits 都设成 `SIZE_MAX / 2`，不做大小限制，和"加载时不检查上限"一致）。每条命令必须以 `*` 开头，因为写入的一定是 RESP，碰到 inline 格式就算文件损坏；
-  - **命令怎么执行：** persistence 不知道命令表（它在 `kvstore.c` 里）。所以 `main` 传进来一个回调 `int apply(const struct resp_cmd *cmd)`，由 `kvstore.c` 新增的 `kvs_aof_apply_command` 实现：用 `kvs_find_command` 找到命令，只接受 SET / MOD / DEL 并检查 argc，然后直接调用引擎；不回复、不传播给从节点、不再写 AOF、不检查大小。返回 0 = 执行了，> 0 = 跳过（比如 SET 的 key 已存在），< 0 = 不认识的命令或参数个数不对；
-  - `resp_parse` 返回 `> 0`：执行这条命令。`apply < 0` 算损坏，报出偏移量并拒绝启动；
+  - **命令怎么执行：** 命令表在第 3a 部分已经抽成了 `src/command/command.{h,c}`，所以 `aof.c` 自己就能执行命令，不需要回调：用 `kvs_find_command` 找到命令，用 `kvs_is_write` 只接受 SET / MOD / DEL，检查 argc，再调用 `kvs_command_exec_write`；不回复、不传播给从节点、不再写 AOF、不检查大小。它的返回值 0 = 执行了，> 0 = 跳过（比如 SET 的 key 已存在），< 0 = 引擎出错；不认识的命令、不是写命令、参数个数不对，都算损坏；
+  - `resp_parse` 返回 `> 0`：执行这条命令。查不到命令、参数不对或者引擎出错，都报出偏移量并拒绝启动；
   - 返回 `-1`（格式错误）：报 `corrupt command at offset X: <原因>`，拒绝启动，文件不动；
   - 返回 `0`（文件在命令中间结束）：尾部被截断，按 `aof-load-truncated` 处理（见下）；
   - 文件开头是 `KAOF` 时报 `<file> is the old binary AOF format, no longer supported (delete it)`。
@@ -89,7 +89,7 @@
 - `check_persist`：模式是 aof 而没有填 `aof-load-truncated`，报 `persistence aof needs aof-load-truncated`。因为 yes/no 解析后是 0/1，要另外记一个"填过没有"的标记，比如用 -1 表示没填，在 `kvs_config_load` 开头初始化。
 - `main`：
   - 在加载数据之前调用 `kvs_snapshot_set_checksum(g_cfg.persist.snapshot_checksum)`；
-  - aof 分支调用 `kvs_aof_load(appendfilename, g_cfg.persist.aof_load_truncated, kvs_aof_apply_command)`；
+  - aof 分支调用 `kvs_aof_load(appendfilename, g_cfg.persist.aof_load_truncated)`；
   - 启动打印加上 `snapshot-checksum yes/no`，aof 模式再加 `aof-load-truncated yes/no`。
 - `kvstore.conf` 和 `kvstore-replica.conf`：
   - 加 `snapshot-checksum yes`，注释说明它对应 Redis 的 `rdbchecksum`，以及 no 时写 0、加载时跳过；
@@ -100,7 +100,7 @@
   - 更新文件头注释里的字节布局和 `OFF_*` 常量，`TWO_KEYS_SIZE` 改成新的大小；
   - `test_save_byte_layout`：按 v3 逐字节比较，包括 4 个引擎段、段结束标记、EOF 和 CRC；
   - 损坏文件：原来的 `count too small/large` 换成 `missing EOF`、`bad section byte`、`truncated inside a section`、`version 1 / 2 / 4 refused`；`flipped data byte` 分 checksum yes（失败）和 no（成功）两种；再加 `crc 0 + yes 时接受`；
-  - AOF：`kvs_aof_append` 改成新签名，加载时传一个测试用的 apply 回调，按命令名转发到引擎；补充以下用例：
+  - AOF：`kvs_aof_append` 改成新签名，加载不用回调（`test_persist` 多链接 `src/command/command.c`）；补充以下用例：
     - 文件内容是 RESP 文本（直接比较字节）；
     - 二进制 key / value 的往返；
     - 尾部截断：yes 时截断并加载前面的命令，no 时拒绝且文件不变；
@@ -122,7 +122,7 @@
 
 ## 涉及文件
 - **修改：** `src/persistence/{persist.h,snapshot.c,aof.c}`、`src/config/config.{h,c}`、`src/kvstore.c`、`Makefile`（`out/test_persist`）、`tests/test_persist.c`、`kvstore.conf`、`kvstore-replica.conf`、`README.md`。
-- **复用：** `resp_add_command` / `resp_parse`（`src/protocol/resp.c`）、`kvs_buf`（`src/common/kvs_buf.c`）、`kvs_map_*`（`persist_util.c`）、`kvs_uring_write` / `kvs_uring_fsync`（`uring_file.c`）、`kvs_find_command`（`kvstore.c`）。
+- **复用：** `resp_add_command` / `resp_parse`（`src/protocol/resp.c`）、`kvs_buf`（`src/common/kvs_buf.c`）、`kvs_map_*`（`persist_util.c`）、`kvs_uring_write` / `kvs_uring_fsync`（`uring_file.c`）、`kvs_find_command` / `kvs_is_write` / `kvs_command_exec_write`（第 3a 部分抽出的 `src/command/command.c`）。
 - **不改：** `replication.c`（全量同步仍然收发 snapshot 文件，magic 还是 `KVS1`，`test_replication` 的检查不受影响）。
 
 ## 验证
@@ -136,9 +136,9 @@
 ### 顺序和依赖
 ```
 第 1 部分 snapshot v3 格式  ──▶  第 2 部分 snapshot-checksum
-第 3 部分 AOF 改成 RESP     ──▶  第 4 部分 aof-load-truncated
+第 3a 部分 抽出 command 模块 ──▶  第 3 部分 AOF 改成 RESP  ──▶  第 4 部分 aof-load-truncated
 ```
-snapshot 和 AOF 两条线互不依赖，按 1 → 2 → 3 → 4 的顺序做。第 2 部分改的是第 1 部分写出的 CRC 代码，第 4 部分改的是第 3 部分写出的加载代码，所以每条线内部必须按顺序。
+snapshot 和 AOF 两条线互不依赖，按 1 → 2 → 3a → 3 → 4 的顺序做。第 2 部分改的是第 1 部分写出的 CRC 代码；第 3 部分的 AOF 加载要用第 3a 部分抽出的命令表；第 4 部分改的是第 3 部分写出的加载代码。所以每条线内部必须按顺序。
 
 ### 第 1 部分：snapshot v3 格式（不加任何配置）
 **做什么**（原计划第 1 节）：
@@ -184,19 +184,58 @@ snapshot 和 AOF 两条线互不依赖，按 1 → 2 → 3 → 4 的顺序做。
 - `no` 时文件最后 4 字节是 0，改坏一个数据字节仍能加载；`yes` 时同样改坏会拒绝启动；
 - 主节点 `no`、从节点 `yes` 时，`test_replication` fill / check / stream / sync / syncstream 通过。
 
+### 第 3a 部分：把命令表抽成 command 模块（纯搬迁，不改行为）
+**为什么：** 第 3 部分的 AOF 加载要把 `HSET` 这样的命令名翻译成"哪个引擎、什么操作"，这张表现在在 `kvstore.c` 里，persistence 看不到。原计划用回调绕过去；改成把命令表抽成独立模块，kvstore 和 persistence 都直接用它，和 Redis 加载 AOF 时用同一张命令表（`lookupCommand`）是一个思路。
+
+**依赖关系：**
+```
+   kvstore.c          persistence/aof.c
+        ╲                  ╱
+         ▼                ▼
+     command/command.{h,c}        ← 命令表 + 查找 + 执行写命令
+              │
+              ▼
+     kv_engine/engine.h
+```
+依赖只往下走：`command` 只依赖 engine，不依赖网络、复制、配置、回复。
+
+**做什么：**
+- 新建 `src/command/command.h`、`src/command/command.c`，从 `kvstore.c` 原样搬入：
+  - `enum KVS_OP_*`；
+  - `struct kvs_command` 和 `commands[]`（表本身放在 `command.c` 里，`static`）；
+  - `kvs_find_command(name, len)`：按长度比较、不区分大小写；
+  - `kvs_is_write(op)`：SET / MOD / DEL。
+- 新增 `int kvs_command_exec_write(const struct kvs_command *c, const char *key, size_t klen, const char *value, size_t vlen)`：
+  - 按 `c->op` 调用 `kvs_engine_set` / `kvs_engine_mod` / `kvs_engine_del`，返回引擎的返回值（0 成功，> 0 SET 时 key 已存在、MOD / DEL 时 key 不存在，< 0 出错）；
+  - 不是写命令就返回 -1；
+  - 只做"改引擎"这一件事：回复、传播给从节点、写 AOF、检查大小，都由调用方决定。
+- `kvstore.c`：
+  - 删掉搬走的部分，改成 `#include "command/command.h"`；
+  - `kvs_filter_protocol` 里 SET / MOD / DEL 三个分支的引擎调用改成 `kvs_command_exec_write`。三个分支后面的传播、写 AOF、回复保持不变（它们的回复文字不同：SET 是 `key exists`，MOD / DEL 是 `no such key`）。
+- `Makefile`：`SERVER_SRC` 加 `src/command/command.c`，`SERVER_HDR` 加 `src/command/command.h`。
+- `compile_flags.txt` 不用改（已经有 `-Isrc`）。
+
+**文件：** 新增 `src/command/command.{h,c}`；修改 `src/kvstore.c`、`Makefile`。
+
+**验证：**
+- `make all` 没有警告（NtyCo 和 reactor 两种都编译）；
+- `make test`、`test_kv_store`（覆盖所有命令、错误回复、pipeline）、`test_ntyco` 通过；
+- `test_replication` 的 fill / check / stream / readonly 通过（只读检查用到 `kvs_is_write`）；
+- 行为和改动前完全一样。
+
 ### 第 3 部分：AOF 改成 RESP（不加配置，截断的处理方式保持现在的样子）
 **做什么**（原计划第 3 节，`aof-load-truncated` 除外）：
 - **格式：** AOF 没有文件头，内容就是一条条 RESP 命令；
 - **写：** `kvs_aof_append(cmd, key, klen, value, vlen)` 用 `resp_add_command` 组装，`kvstore.c` 的三处传 `c->name`；
-- **读：** `kvs_aof_load(path, apply)` 用 `resp_parse` 解析，命令由 `kvstore.c` 新增的 `kvs_aof_apply_command` 回调执行；
+- **读：** `kvs_aof_load(path)` 用 `resp_parse` 解析，再用第 3a 部分的 `kvs_find_command` + `kvs_is_write` 找到命令、检查参数个数，由 `kvs_command_exec_write` 执行，不需要回调；
 - **截断：** 文件最后一条命令不完整时，和现在一样**自动截掉后启动**（相当于固定为 yes）；
 - **报错：** 格式错误、命令不认识，都报出偏移量并拒绝启动；`KAOF` 开头的旧文件被拒绝；
 - **删掉：** 二进制格式的全部代码和常量（`KVS_AOF_OP_*`、`KVS_AOF_MAGIC/VERSION/HEADER_SIZE`、`aof_record_t` 等）。
 
 **文件：**
 - `src/persistence/{aof.c,persist.h}`；
-- `src/kvstore.c`；
-- `Makefile`：`out/test_persist` 加上 `resp.c`、`kvs_buf.c`；
+- `src/kvstore.c`：三处 `kvs_aof_append` 改传 `c->name`；
+- `Makefile`：`out/test_persist` 加上 `resp.c`、`kvs_buf.c`、`command.c`；
 - `tests/test_persist.c`：AOF 部分；
 - README 里描述 AOF 的那一句。
 

@@ -4,10 +4,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <unistd.h>
 
 #include "net/net.h"
+#include "command/command.h"
 #include "kv_engine/engine.h"
 #include "config/config.h"
 #include "persistence/persist.h"
@@ -23,72 +23,6 @@
 int g_cur_fd            = -1; // see net/net.h
 int g_cur_from_master   = 0;
 static int g_is_replica = 0;  // 1 when this process runs as a replica (--replicaof)
-
-enum {
-    KVS_OP_START = 0,
-
-    KVS_OP_SET = KVS_OP_START,
-    KVS_OP_GET,
-    KVS_OP_DEL,
-    KVS_OP_MOD,
-    KVS_OP_EXIST,
-    KVS_OP_SAVE,
-    KVS_OP_SYNC,
-
-    KVS_OP_END,
-};
-
-struct kvs_command {
-    const char *name;
-    int         op;
-    int         engine; // KVS_ENGINE_xxx; -1 for commands that are not about one engine
-    int         argc;   // argument count, including the command name (at most KVS_MAX_ARGS)
-};
-
-static const struct kvs_command commands[] = {
-    {"ASET",    KVS_OP_SET,   KVS_ENGINE_ARRAY,    3},
-    {"AGET",    KVS_OP_GET,   KVS_ENGINE_ARRAY,    2},
-    {"ADEL",    KVS_OP_DEL,   KVS_ENGINE_ARRAY,    2},
-    {"AMOD",    KVS_OP_MOD,   KVS_ENGINE_ARRAY,    3},
-    {"AEXIST",  KVS_OP_EXIST, KVS_ENGINE_ARRAY,    2},
-
-    {"HSET",    KVS_OP_SET,   KVS_ENGINE_HASH,     3},
-    {"HGET",    KVS_OP_GET,   KVS_ENGINE_HASH,     2},
-    {"HDEL",    KVS_OP_DEL,   KVS_ENGINE_HASH,     2},
-    {"HMOD",    KVS_OP_MOD,   KVS_ENGINE_HASH,     3},
-    {"HEXIST",  KVS_OP_EXIST, KVS_ENGINE_HASH,     2},
-
-    {"RBSET",   KVS_OP_SET,   KVS_ENGINE_RBTREE,   3},
-    {"RBGET",   KVS_OP_GET,   KVS_ENGINE_RBTREE,   2},
-    {"RBDEL",   KVS_OP_DEL,   KVS_ENGINE_RBTREE,   2},
-    {"RBMOD",   KVS_OP_MOD,   KVS_ENGINE_RBTREE,   3},
-    {"RBEXIST", KVS_OP_EXIST, KVS_ENGINE_RBTREE,   2},
-
-    {"SSET",    KVS_OP_SET,   KVS_ENGINE_SKIPLIST, 3},
-    {"SGET",    KVS_OP_GET,   KVS_ENGINE_SKIPLIST, 2},
-    {"SDEL",    KVS_OP_DEL,   KVS_ENGINE_SKIPLIST, 2},
-    {"SMOD",    KVS_OP_MOD,   KVS_ENGINE_SKIPLIST, 3},
-    {"SEXIST",  KVS_OP_EXIST, KVS_ENGINE_SKIPLIST, 2},
-
-    {"SAVE",    KVS_OP_SAVE,  -1,                  1}, // all engines
-    {"SYNC",    KVS_OP_SYNC,  -1,                  1}, // sent by a replica
-};
-
-#define KVS_COMMAND_COUNT ((int)(sizeof(commands) / sizeof(commands[0])))
-
-static const struct kvs_command *kvs_find_command(const char *name, size_t len) {
-    for (int i = 0; i < KVS_COMMAND_COUNT; i++) {
-        if (strlen(commands[i].name) == len && strncasecmp(name, commands[i].name, len) == 0) {
-            return &commands[i];
-        }
-    }
-    return NULL;
-}
-
-// a write: replicas refuse it from clients, and its key / value sizes are checked
-static int kvs_is_write(int op) {
-    return op == KVS_OP_SET || op == KVS_OP_MOD || op == KVS_OP_DEL;
-}
 
 // reply to a SET / DEL / MOD from the engine's return value.
 // positive: SET -> the key already exists, DEL / MOD -> the key does not exist
@@ -152,7 +86,7 @@ int kvs_filter_protocol(const struct resp_cmd *cmd, struct kvs_buf *out) {
         // SET / DEL / MOD: kvs_aof_append writes only in aof mode (in snapshot and none mode the
         // AOF is never opened, and appending to an unopened AOF does nothing)
         case KVS_OP_SET:
-            ret = kvs_engine_set(eng, key, klen, value, vlen);
+            ret = kvs_command_exec_write(c, key, klen, value, vlen);
 
             // the engine changed: replicas must change too, even if the AOF write below fails
             if (ret == 0) {
@@ -171,7 +105,7 @@ int kvs_filter_protocol(const struct resp_cmd *cmd, struct kvs_buf *out) {
             return result == NULL ? resp_add_nil(out) : resp_add_bulk(out, result, rlen);
         }
         case KVS_OP_DEL:
-            ret = kvs_engine_del(eng, key, klen);
+            ret = kvs_command_exec_write(c, key, klen, NULL, 0);
 
             if (ret == 0) {
                 kvs_repl_propagate(c->name, key, klen, NULL, 0);
@@ -183,7 +117,7 @@ int kvs_filter_protocol(const struct resp_cmd *cmd, struct kvs_buf *out) {
 
             return kvs_reply_write(out, ret, "ERR no such key");
         case KVS_OP_MOD:
-            ret = kvs_engine_mod(eng, key, klen, value, vlen);
+            ret = kvs_command_exec_write(c, key, klen, value, vlen);
 
             if (ret == 0) {
                 kvs_repl_propagate(c->name, key, klen, value, vlen);
