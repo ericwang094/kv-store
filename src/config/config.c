@@ -154,13 +154,36 @@ static int apply_appendfilename(const char *path, int lineno, const char *value)
                            sizeof(g_cfg.persist.appendfilename));
 }
 
-// snapshot and aof need both file names (whichever mode is used, so switching it is one line);
-// none uses neither. The parser never gives an empty value, so "" means the line was missing
+// "yes" -> 1, "no" -> 0
+static int apply_yes_no(const char *path, int lineno, const char *setting, const char *value, int *out) {
+    if (strcmp(value, "yes") == 0) {
+        *out = 1;
+    } else if (strcmp(value, "no") == 0) {
+        *out = 0;
+    } else {
+        fprintf(stderr, LINE_FMT "bad %s '%s' (want yes or no)\n", path, lineno, setting, value);
+        return -1;
+    }
+    return 0;
+}
+
+static int apply_snapshot_checksum(const char *path, int lineno, const char *value) {
+    return apply_yes_no(path, lineno, "snapshot-checksum", value, &g_cfg.persist.snapshot_checksum);
+}
+
+static int apply_aof_load_truncated(const char *path, int lineno, const char *value) {
+    return apply_yes_no(path, lineno, "aof-load-truncated", value, &g_cfg.persist.aof_load_truncated);
+}
+
 static int check_persist(const char *path) {
     if (g_cfg.persist.mode != KVS_PERSIST_NONE &&
         (g_cfg.persist.dbfilename[0] == '\0' || g_cfg.persist.appendfilename[0] == '\0')) {
         fprintf(stderr, "config: %s: persistence %s needs dbfilename and appendfilename\n", path,
                 kvs_persist_name(g_cfg.persist.mode));
+        return -1;
+    }
+    if (g_cfg.persist.mode == KVS_PERSIST_AOF && g_cfg.persist.aof_load_truncated < 0) {
+        fprintf(stderr, "config: %s: persistence aof needs aof-load-truncated\n", path);
         return -1;
     }
     return 0;
@@ -239,6 +262,8 @@ static const struct kvs_setting settings[] = {
     {"dir",                apply_dir,                1},
     {"dbfilename",         apply_dbfilename,         0}, // required unless persistence is none (check_persist)
     {"appendfilename",     apply_appendfilename,     0}, // required unless persistence is none (check_persist)
+    {"snapshot-checksum",  apply_snapshot_checksum,  1},
+    {"aof-load-truncated", apply_aof_load_truncated, 0}, // required for persistence aof (check_persist)
     {"mempool-size",       apply_mempool_size,       1},
     {"mempool-block-size", apply_mempool_block_size, 1},
     {"max-key-size",       apply_max_key_size,       1},
@@ -289,6 +314,8 @@ int kvs_config_load(const char *path) {
         fprintf(stderr, "config: cannot open %s: %s\n", path, strerror(errno));
         return -1;
     }
+
+    g_cfg.persist.aof_load_truncated = -1; // not set, unlike the other optional settings' 0
 
     char line[2048];
     int  lineno = 0;

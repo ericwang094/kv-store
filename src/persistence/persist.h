@@ -32,11 +32,14 @@ void kvs_map_close(struct kvs_map *m);
 // ------- SNAPSHOT -----
 
 /**
-* Format of the snapshot file (version 2)
-* [magic "KVS1"][version u8][count u32]
-*  [engine u8][klen u32][key bytes][vlen u32][value bytes]   x count, all engines
-* [checksum u32]   crc of every record byte (engine .. value)
-* engine is KVS_ENGINE_xxx (kv_engine/engine.h). Version 1 files (no engine byte) are refused.
+* Format of the snapshot file (version 3)
+* [magic "KVS1"][version u8]
+* [engine u8]                                     one section per engine, in engine order
+*    [klen u32][key bytes][vlen u32][value bytes]  every record of that engine (no engine byte)
+*    [0xFFFFFFFF]                                  section end: read where the next klen would be
+* ... the other engines' sections
+* [0xFF]                                          EOF
+* [checksum u32]   crc of every byte from the magic to the EOF byte; 0 = saved without a checksum
 */
 
 // 0 replayed, 1 file does not exist <0 error
@@ -44,49 +47,49 @@ int kvs_snapshot_load(const char *path);
 
 
 #define KVS_SNAPSHOT_MAGIC "KVS1"
-#define KVS_SNAPSHOT_VERSION 2
+#define KVS_SNAPSHOT_VERSION 3
+#define KVS_SNAPSHOT_SECTION_END 0xFFFFFFFFu
+#define KVS_SNAPSHOT_EOF 0xFF
 
 // 0 success, < 0 error
 int kvs_snapshot_save(const char *path);
+
+// config "snapshot-checksum" (Redis: rdbchecksum); call before any save or load, default on.
+//   on:  save writes the crc; load checks it, except a crc of 0 (saved with it off: a warning)
+//   off: save writes 0 (and skips computing it); load checks nothing
+void kvs_snapshot_set_checksum(int on);
 
 // 0 loaded, 1 file does not exist (fresh start), < 0 corrupt / io err
 
 // ------ AOF ------
 /**
- * [magic "KAOF" 4B][version u8]
- *   [op u8][engine u8][klen u32][key][vlen u32][value][crc u32]
- * crc covers op .. value of that one record. DEL has vlen = 0.
- * engine is KVS_ENGINE_xxx (kv_engine/engine.h). Version 1 files (no engine byte) are refused.
+ * The AOF is plain RESP, like Redis: every write command, one after another, as the same
+ * RESP array a replica gets for it. No header, no checksum; `cat` shows it:
+ *   *3\r\n$4\r\nHSET\r\n$4\r\nname\r\n$4\r\neric\r\n      HSET name eric
+ *   *2\r\n$5\r\nRBDEL\r\n$1\r\nk\r\n                      RBDEL k
+ * The command name says the engine and the operation (command/command.h). Files in the old
+ * binary format (starting with "KAOF") are refused.
  */
 
-#define KVS_AOF_MAGIC "KAOF"
-#define KVS_AOF_VERSION 2
-#define KVS_AOF_HEADER_SIZE 5  // magic(4) + version(1)
-
-// the op byte of an AOF record: these values are stored on disk
-enum {
-    KVS_AOF_OP_START = 0,
-
-    KVS_AOF_OP_SET = KVS_AOF_OP_START,
-    KVS_AOF_OP_MOD,
-    KVS_AOF_OP_DEL,
-
-    KVS_AOF_OP_END,
-};
-
-// open for appending, create with a header if is missing. 0 ok, < 0 error
+// open for appending, create it if it is missing. 0 ok, < 0 error
 int kvs_aof_open(const char *path);
 
-// append one record (op on engine) and fsync. value is NULL (and value_len 0) for DEL.
-// key / value are binary safe: key_len / value_len bytes, '\0' included.
-// 0 ok, < 0 write fail
-int kvs_aof_append(uint8_t engine, uint8_t op, const char *key, size_t key_len, const char *value,
-                   size_t value_len);
+// append one write command (cmd is its name, e.g. "HSET") and fsync.
+// no AOF is open. 0 ok, < 0 write fail
+int kvs_aof_append(const char *cmd, const char *key, size_t klen, const char *value, size_t vlen);
+
 void kvs_aof_close(void);
 
-// drop all records, keep the header. 0 ok, < 0 error.
+// drop every command. 0 ok, < 0 error.
 // The server no longer calls it (snapshot and aof are separate modes); kept for tests.
 int kvs_aof_reset(void);
-int kvs_aof_load(const char *path);
+
+// replay the AOF into the engines. load_truncated is config "aof-load-truncated" (as in Redis),
+// for a file whose last command is incomplete (a crash while appending it):
+//   1: drop that command (truncate the file after the last complete one) and load the rest
+//   0: refuse to load, the file is left as it is
+// Any other damage is refused either way.
+// 0 loaded, 1 file does not exist (fresh start), < 0 corrupt / io err
+int kvs_aof_load(const char *path, int load_truncated);
 
 #endif

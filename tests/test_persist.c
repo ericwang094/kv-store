@@ -21,19 +21,26 @@
 #define H KVS_ENGINE_HASH
 
 /*
- * Layout of the snapshot holding only name -> eric and age -> 18 (hash engine):
- *   0  magic "KVS1"      4  version      5  count
- *   9  first record: engine(1) klen(4) key vlen(4) value
- *  40  crc                               44 end of file
+ * Layout of the snapshot holding only name -> eric and age -> 18 (hash engine, number 1):
+ *   0  magic "KVS1"      4  version
+ *   5  array section:    engine 0, section end FFFFFFFF
+ *  10  hash section:     engine 1
+ *  11    first record:   klen(4) key vlen(4) value, then the second record
+ *  40    section end FFFFFFFF
+ *  44  rbtree section    49  skiplist section (each: engine byte + section end)
+ *  54  EOF 0xFF          55  crc            59 end of file
  * Records come out in bucket order, so a test may only assume that the
- * first record starts at 9 and its key starts at 14.
+ * first record starts at 11 and its key starts at 15.
  */
-#define TWO_KEYS_SIZE 44
+#define TWO_KEYS_SIZE 59
 #define OFF_VERSION 4
-#define OFF_COUNT 5
-#define OFF_FIRST_ENGINE 9
-#define OFF_FIRST_KLEN 10
-#define OFF_FIRST_KEY 14
+#define OFF_ARRAY_SECTION 5
+#define OFF_HASH_SECTION 10
+#define OFF_FIRST_KLEN 11
+#define OFF_FIRST_KEY 15
+#define OFF_HASH_END 40
+#define OFF_EOF 54
+#define EMPTY_SIZE 30 // header 5 + 4 sections x 5 + EOF 1 + crc 4
 
 static void setup(void) {
     // every engine gets its own 1 MB pool with 32-byte blocks:
@@ -138,7 +145,7 @@ static void make_two_key_snapshot(void) {
 
 static void test_save_byte_layout(void) {
     // one record, so the order is fixed and the whole file can be compared.
-    // The crc is the standard CRC32 (python: zlib.crc32) of bytes 9..20.
+    // The crc is the standard CRC32 (python: zlib.crc32) of bytes 0..35: magic to EOF.
     clean_files();
     setup();
     assert(kvs_engine_set(H, S("k"), S("v")) == 0);
@@ -146,14 +153,21 @@ static void test_save_byte_layout(void) {
 
     const unsigned char expected[] = {
         'K', 'V', 'S', '1',     // magic
-        0x02,                   // version
-        0x01, 0x00, 0x00, 0x00, // count = 1 (filled in after the traversal)
-        0x01,                   // engine = KVS_ENGINE_HASH
-        0x01, 0x00, 0x00, 0x00, // klen = 1
+        0x03,                   // version
+        0x00,                   // array section (KVS_ENGINE_ARRAY) ...
+        0xff, 0xff, 0xff, 0xff, // ... empty: its section end right away
+        0x01,                   // hash section (KVS_ENGINE_HASH)
+        0x01, 0x00, 0x00, 0x00, // klen = 1 (no engine byte in a record)
         'k',                    //
         0x01, 0x00, 0x00, 0x00, // vlen = 1
         'v',                    //
-        0x32, 0x07, 0xfe, 0xa3, // crc32 = 0xa3fe0732, little-endian
+        0xff, 0xff, 0xff, 0xff, // hash section end
+        0x02,                   // rbtree section
+        0xff, 0xff, 0xff, 0xff, //
+        0x03,                   // skiplist section
+        0xff, 0xff, 0xff, 0xff, //
+        0xff,                   // EOF
+        0x49, 0x70, 0xcb, 0x2d, // crc32 = 0x2dcb7049, little-endian
     };
     unsigned char got[64];
     assert(read_file(PATH, got, sizeof(got)) == (long)sizeof(expected));
@@ -245,7 +259,7 @@ static void test_roundtrip_empty_store(void) {
     clean_files();
     setup();
     assert(kvs_snapshot_save(PATH) == 0);
-    assert(file_size(PATH) == 13); // header 9 + crc 4, no records
+    assert(file_size(PATH) == EMPTY_SIZE); // four empty sections, EOF and crc
 
     restart();
     assert(kvs_snapshot_load(PATH) == 0);
@@ -342,17 +356,31 @@ static void test_load_corrupt_files(void) {
     patch_file(0, "X", 1);
     expect_load_fails("bad magic");
 
+    // only version 3 is loaded: older formats (1: no engine byte, 2: a count and an engine byte
+    // per record) and unknown newer ones are refused
     make_two_key_snapshot();
-    patch_file(OFF_VERSION, "\x01", 1); // the old format, without engine bytes
+    patch_file(OFF_VERSION, "\x01", 1);
     expect_load_fails("version 1");
 
     make_two_key_snapshot();
-    patch_file(OFF_VERSION, "\x03", 1);
-    expect_load_fails("unsupported version");
+    patch_file(OFF_VERSION, "\x02", 1);
+    expect_load_fails("version 2");
 
     make_two_key_snapshot();
-    patch_file(OFF_FIRST_ENGINE, "\x09", 1); // no such engine
+    patch_file(OFF_VERSION, "\x04", 1);
+    expect_load_fails("version 4");
+
+    make_two_key_snapshot();
+    patch_file(OFF_HASH_SECTION, "\x09", 1); // no such engine
     expect_load_fails("bad engine byte");
+
+    make_two_key_snapshot();
+    patch_file(OFF_EOF, "\x07", 1); // EOF byte replaced by something that is not an engine
+    expect_load_fails("bad EOF byte");
+
+    make_two_key_snapshot();
+    patch_file(OFF_HASH_END, "\x00", 1); // section end -> a klen: reads on into the next sections
+    expect_load_fails("broken section end");
 
     make_two_key_snapshot();
     patch_file(OFF_FIRST_KEY + 1, "#", 1); // one byte inside a key
@@ -363,12 +391,8 @@ static void test_load_corrupt_files(void) {
     expect_load_fails("flipped crc byte");
 
     make_two_key_snapshot();
-    patch_file(OFF_COUNT, "\x01", 1); // count 2 -> 1
-    expect_load_fails("count too small");
-
-    make_two_key_snapshot();
-    patch_file(OFF_COUNT, "\x03", 1); // count 2 -> 3
-    expect_load_fails("count too large");
+    patch_file(OFF_ARRAY_SECTION, "\x02", 1); // header bytes are covered by the crc too
+    expect_load_fails("section byte changed (crc)");
 
     make_two_key_snapshot();
     patch_file(OFF_FIRST_KLEN, "\xff\xff\xff\x7f", 4); // klen ~ 2GB
@@ -383,7 +407,15 @@ static void test_load_corrupt_files(void) {
     expect_load_fails("truncated inside a record");
 
     make_two_key_snapshot();
-    assert(truncate(PATH, 7) == 0);
+    assert(truncate(PATH, OFF_HASH_END + 2) == 0);
+    expect_load_fails("truncated inside a section end");
+
+    make_two_key_snapshot();
+    assert(truncate(PATH, OFF_EOF) == 0);
+    expect_load_fails("no EOF");
+
+    make_two_key_snapshot();
+    assert(truncate(PATH, 3) == 0);
     expect_load_fails("truncated header");
 
     make_two_key_snapshot();
@@ -393,6 +425,51 @@ static void test_load_corrupt_files(void) {
     make_two_key_snapshot();
     append_file("x", 1);
     expect_load_fails("trailing byte after crc");
+}
+
+/* ---------- snapshot-checksum ---------- */
+
+static uint32_t crc_in_file(void) {
+    unsigned char buf[64];
+    long          n = read_file(PATH, buf, sizeof(buf));
+    uint32_t      crc;
+    memcpy(&crc, buf + n - 4, 4);
+    return crc;
+}
+
+static void test_checksum_setting(void) {
+    printf("snapshot-checksum cases:\n");
+
+    // no: the crc is written as 0, and a damaged file still loads (nothing is checked)
+    kvs_snapshot_set_checksum(0);
+    make_two_key_snapshot();
+    assert(crc_in_file() == 0);
+    patch_file(OFF_FIRST_KEY + 1, "#", 1);
+    assert(kvs_snapshot_load(PATH) == 0);
+    assert(store_count() == 2);
+    teardown();
+
+    // yes, loading a file saved with no (crc 0): loaded with a warning, not checked
+    make_two_key_snapshot(); // still saved with no
+    kvs_snapshot_set_checksum(1);
+    printf("  expected warning: ");
+    fflush(stdout);
+    assert(kvs_snapshot_load(PATH) == 0);
+    assert(store_count() == 2);
+    teardown();
+
+    // yes: a real crc, and a damaged file fails; the same file loads once checking is off
+    make_two_key_snapshot();
+    assert(crc_in_file() != 0);
+    patch_file(OFF_FIRST_KEY + 1, "#", 1);
+    printf("  expected failure: ");
+    fflush(stdout);
+    assert(kvs_snapshot_load(PATH) < 0);
+    restart(); // the failed load already put records in the engines: the crc is checked last
+    kvs_snapshot_set_checksum(0);
+    assert(kvs_snapshot_load(PATH) == 0);
+    kvs_snapshot_set_checksum(1); // the default, for the other tests
+    teardown();
 }
 
 /* ---------- several engines ---------- */
@@ -498,6 +575,11 @@ static void test_binary_all_engines(void) {
     teardown();
 }
 
+// the SET command of each engine (command/command.c)
+static const char *set_cmd[KVS_ENGINE_END] = {
+    [KVS_ENGINE_ARRAY] = "ASET", [KVS_ENGINE_HASH] = "HSET", [KVS_ENGINE_RBTREE] = "RBSET", [KVS_ENGINE_SKIPLIST] = "SSET",
+};
+
 static void test_aof_binary(void) {
     clean_files();
     setup();
@@ -506,17 +588,17 @@ static void test_aof_binary(void) {
     for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
         for (int i = 0; i < BIN_KEYS; i++) {
             size_t vlen = bin_value(i, value);
-            assert(kvs_aof_append(eng, KVS_AOF_OP_SET, bin_keys[i].data, bin_keys[i].len, value, vlen) == 0);
+            assert(kvs_aof_append(set_cmd[eng], bin_keys[i].data, bin_keys[i].len, value, vlen) == 0);
         }
     }
     char *big = make_big(BIG_LEN);
-    assert(kvs_aof_append(H, KVS_AOF_OP_SET, "big\0", 4, big, BIG_LEN) == 0);
-    assert(kvs_aof_append(H, KVS_AOF_OP_MOD, "a\0b", 3, "a\0b\0=\r\n2", 8) == 0);
-    assert(kvs_aof_append(H, KVS_AOF_OP_DEL, "", 0, NULL, 0) == 0); // the empty key
+    assert(kvs_aof_append("HSET", "big\0", 4, big, BIG_LEN) == 0);
+    assert(kvs_aof_append("HMOD", "a\0b", 3, "a\0b\0=\r\n2", 8) == 0);
+    assert(kvs_aof_append("HDEL", "", 0, NULL, 0) == 0); // the empty key
     kvs_aof_close();
 
     restart();
-    assert(kvs_aof_load(AOF_PATH) == 0);
+    assert(kvs_aof_load(AOF_PATH, 1) == 0);
     for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
         if (eng != H) {
             expect_binary(eng);
@@ -538,16 +620,16 @@ static void test_aof_replay_all_engines(void) {
     clean_files();
     setup();
     assert(kvs_aof_open(AOF_PATH) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_ARRAY, KVS_AOF_OP_SET, S("k"), S("a")) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_HASH, KVS_AOF_OP_SET, S("k"), S("h")) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_RBTREE, KVS_AOF_OP_SET, S("k"), S("r")) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_SKIPLIST, KVS_AOF_OP_SET, S("k"), S("s")) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_RBTREE, KVS_AOF_OP_MOD, S("k"), S("r2")) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_SKIPLIST, KVS_AOF_OP_DEL, S("k"), NULL, 0) == 0);
+    assert(kvs_aof_append("ASET", S("k"), S("a")) == 0);
+    assert(kvs_aof_append("HSET", S("k"), S("h")) == 0);
+    assert(kvs_aof_append("RBSET", S("k"), S("r")) == 0);
+    assert(kvs_aof_append("SSET", S("k"), S("s")) == 0);
+    assert(kvs_aof_append("RBMOD", S("k"), S("r2")) == 0);
+    assert(kvs_aof_append("SDEL", S("k"), NULL, 0) == 0);
     kvs_aof_close();
 
     restart();
-    assert(kvs_aof_load(AOF_PATH) == 0);
+    assert(kvs_aof_load(AOF_PATH, 1) == 0);
     assert(store_count() == 3);
     expect_in(KVS_ENGINE_ARRAY, "k", "a");
     expect_in(KVS_ENGINE_HASH, "k", "h");
@@ -556,42 +638,95 @@ static void test_aof_replay_all_engines(void) {
     teardown();
 }
 
+// the file is plain RESP: exactly the bytes a replica gets for each write
+static void test_aof_file_is_resp(void) {
+    clean_files();
+    setup();
+    assert(kvs_aof_open(AOF_PATH) == 0);
+    assert(kvs_aof_append("HSET", S("name"), S("eric")) == 0);
+    assert(kvs_aof_append("RBDEL", S("k"), NULL, 0) == 0);
+    kvs_aof_close();
+
+    const char expected[] = "*3\r\n$4\r\nHSET\r\n$4\r\nname\r\n$4\r\neric\r\n"
+                            "*2\r\n$5\r\nRBDEL\r\n$1\r\nk\r\n";
+    unsigned char got[128];
+    assert(read_file(AOF_PATH, got, sizeof(got)) == (long)sizeof(expected) - 1);
+    assert(memcmp(got, expected, sizeof(expected) - 1) == 0);
+    teardown();
+}
+
+// a crash while appending leaves the last command cut short. Two commands, the second cut;
+// returns where the first one ends
+static long make_truncated_aof(void) {
+    clean_files();
+    setup();
+    assert(kvs_aof_open(AOF_PATH) == 0);
+    assert(kvs_aof_append("HSET", S("a"), S("1")) == 0);
+    long first_end = file_size(AOF_PATH);
+    assert(kvs_aof_append("HSET", S("b"), S("2")) == 0);
+    kvs_aof_close();
+    assert(truncate(AOF_PATH, file_size(AOF_PATH) - 3) == 0); // inside the second command
+    restart();
+    return first_end;
+}
+
+// aof-load-truncated yes: the cut command is dropped, the rest replayed
+static void test_aof_truncated_tail_yes(void) {
+    long first_end = make_truncated_aof();
+    printf("aof truncated tail, yes (the \"dropping\" line is expected):\n  ");
+    fflush(stdout);
+    assert(kvs_aof_load(AOF_PATH, 1) == 0);
+    expect("a", "1");
+    assert(kvs_engine_get(H, S("b"), NULL) == NULL);
+    assert(file_size(AOF_PATH) == first_end); // new appends start after the last whole command
+    teardown();
+}
+
+// aof-load-truncated no: the load is refused and the file is not touched
+static void test_aof_truncated_tail_no(void) {
+    make_truncated_aof();
+    unsigned char before[128], after[128];
+    long          len = read_file(AOF_PATH, before, sizeof(before));
+    assert(len > 0);
+
+    printf("aof truncated tail, no (the \"incomplete command\" line is expected):\n  ");
+    fflush(stdout);
+    assert(kvs_aof_load(AOF_PATH, 0) < 0);
+    assert(read_file(AOF_PATH, after, sizeof(after)) == len);
+    assert(memcmp(before, after, (size_t)len) == 0);
+    teardown();
+}
+
 // write raw bytes as the whole aof file
-static void write_aof(const unsigned char *data, size_t len) {
+static void write_aof(const char *data, size_t len) {
     FILE *fp = fopen(AOF_PATH, "wb");
     assert(fp != NULL);
     assert(fwrite(data, 1, len, fp) == len);
     fclose(fp);
 }
 
+static void expect_aof_fails(const char *what, const char *data, size_t len) {
+    clean_files();
+    setup();
+    write_aof(data, len);
+    printf("  aof: %-31s ", what);
+    fflush(stdout);
+    assert(kvs_aof_load(AOF_PATH, 1) < 0);
+    teardown();
+}
+
+#define BAD(what, lit) expect_aof_fails(what, lit, sizeof(lit) - 1)
+
 static void test_aof_load_refuses_bad_files(void) {
     printf("bad aof cases (the \"aof load failed\" lines are expected):\n");
-
-    // version 1: the old format, without an engine byte
-    clean_files();
-    setup();
-    const unsigned char v1[] = {'K', 'A', 'O', 'F', 0x01};
-    write_aof(v1, sizeof(v1));
-    printf("  aof: %-31s ", "version 1");
-    fflush(stdout);
-    assert(kvs_aof_load(AOF_PATH) < 0);
-    teardown();
-
-    // a record naming an engine that does not exist
-    clean_files();
-    setup();
-    assert(kvs_aof_open(AOF_PATH) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_HASH, KVS_AOF_OP_SET, S("k"), S("v")) == 0);
-    kvs_aof_close();
-    FILE *fp = fopen(AOF_PATH, "r+b");
-    assert(fp != NULL);
-    assert(fseek(fp, KVS_AOF_HEADER_SIZE + 1, SEEK_SET) == 0); // engine byte, after op
-    assert(fputc(0x09, fp) == 0x09);
-    fclose(fp);
-    printf("  aof: %-31s ", "bad engine byte");
-    fflush(stdout);
-    assert(kvs_aof_load(AOF_PATH) < 0);
-    teardown();
+    BAD("old binary format (KAOF)", "KAOF\x02");
+    BAD("inline command", "HSET k v\r\n");
+    BAD("bad bulk length", "*3\r\n$4\r\nHSET\r\n$x\r\nk\r\n$1\r\nv\r\n");
+    BAD("bulk not ended by CRLF", "*3\r\n$4\r\nHSET\r\n$1\r\nkX\r\n$1\r\nv\r\n");
+    BAD("unknown command", "*3\r\n$4\r\nNOPE\r\n$1\r\nk\r\n$1\r\nv\r\n");
+    BAD("not a write (HGET)", "*2\r\n$4\r\nHGET\r\n$1\r\nk\r\n");
+    BAD("wrong argument count", "*2\r\n$4\r\nHSET\r\n$1\r\nk\r\n");
+    BAD("damage after a good command", "*3\r\n$4\r\nHSET\r\n$1\r\nk\r\n$1\r\nv\r\n#junk\r\n");
 }
 
 int main(void) {
@@ -607,9 +742,13 @@ int main(void) {
     test_load_bad_args();
     test_load_no_permission();
     test_load_corrupt_files();
+    test_checksum_setting();
     test_roundtrip_all_engines();
     test_aof_replay_all_engines();
     test_aof_load_refuses_bad_files();
+    test_aof_file_is_resp();
+    test_aof_truncated_tail_yes();
+    test_aof_truncated_tail_no();
     test_binary_all_engines();
     test_aof_binary();
     clean_files();

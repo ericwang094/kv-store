@@ -4,10 +4,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <unistd.h>
 
 #include "net/net.h"
+#include "command/command.h"
 #include "kv_engine/engine.h"
 #include "config/config.h"
 #include "persistence/persist.h"
@@ -23,72 +23,6 @@
 int g_cur_fd            = -1; // see net/net.h
 int g_cur_from_master   = 0;
 static int g_is_replica = 0;  // 1 when this process runs as a replica (--replicaof)
-
-enum {
-    KVS_OP_START = 0,
-
-    KVS_OP_SET = KVS_OP_START,
-    KVS_OP_GET,
-    KVS_OP_DEL,
-    KVS_OP_MOD,
-    KVS_OP_EXIST,
-    KVS_OP_SAVE,
-    KVS_OP_SYNC,
-
-    KVS_OP_END,
-};
-
-struct kvs_command {
-    const char *name;
-    int         op;
-    int         engine; // KVS_ENGINE_xxx; -1 for commands that are not about one engine
-    int         argc;   // argument count, including the command name (at most KVS_MAX_ARGS)
-};
-
-static const struct kvs_command commands[] = {
-    {"ASET",    KVS_OP_SET,   KVS_ENGINE_ARRAY,    3},
-    {"AGET",    KVS_OP_GET,   KVS_ENGINE_ARRAY,    2},
-    {"ADEL",    KVS_OP_DEL,   KVS_ENGINE_ARRAY,    2},
-    {"AMOD",    KVS_OP_MOD,   KVS_ENGINE_ARRAY,    3},
-    {"AEXIST",  KVS_OP_EXIST, KVS_ENGINE_ARRAY,    2},
-
-    {"HSET",    KVS_OP_SET,   KVS_ENGINE_HASH,     3},
-    {"HGET",    KVS_OP_GET,   KVS_ENGINE_HASH,     2},
-    {"HDEL",    KVS_OP_DEL,   KVS_ENGINE_HASH,     2},
-    {"HMOD",    KVS_OP_MOD,   KVS_ENGINE_HASH,     3},
-    {"HEXIST",  KVS_OP_EXIST, KVS_ENGINE_HASH,     2},
-
-    {"RBSET",   KVS_OP_SET,   KVS_ENGINE_RBTREE,   3},
-    {"RBGET",   KVS_OP_GET,   KVS_ENGINE_RBTREE,   2},
-    {"RBDEL",   KVS_OP_DEL,   KVS_ENGINE_RBTREE,   2},
-    {"RBMOD",   KVS_OP_MOD,   KVS_ENGINE_RBTREE,   3},
-    {"RBEXIST", KVS_OP_EXIST, KVS_ENGINE_RBTREE,   2},
-
-    {"SSET",    KVS_OP_SET,   KVS_ENGINE_SKIPLIST, 3},
-    {"SGET",    KVS_OP_GET,   KVS_ENGINE_SKIPLIST, 2},
-    {"SDEL",    KVS_OP_DEL,   KVS_ENGINE_SKIPLIST, 2},
-    {"SMOD",    KVS_OP_MOD,   KVS_ENGINE_SKIPLIST, 3},
-    {"SEXIST",  KVS_OP_EXIST, KVS_ENGINE_SKIPLIST, 2},
-
-    {"SAVE",    KVS_OP_SAVE,  -1,                  1}, // all engines
-    {"SYNC",    KVS_OP_SYNC,  -1,                  1}, // sent by a replica
-};
-
-#define KVS_COMMAND_COUNT ((int)(sizeof(commands) / sizeof(commands[0])))
-
-static const struct kvs_command *kvs_find_command(const char *name, size_t len) {
-    for (int i = 0; i < KVS_COMMAND_COUNT; i++) {
-        if (strlen(commands[i].name) == len && strncasecmp(name, commands[i].name, len) == 0) {
-            return &commands[i];
-        }
-    }
-    return NULL;
-}
-
-// a write: replicas refuse it from clients, and its key / value sizes are checked
-static int kvs_is_write(int op) {
-    return op == KVS_OP_SET || op == KVS_OP_MOD || op == KVS_OP_DEL;
-}
 
 // reply to a SET / DEL / MOD from the engine's return value.
 // positive: SET -> the key already exists, DEL / MOD -> the key does not exist
@@ -152,7 +86,7 @@ int kvs_filter_protocol(const struct resp_cmd *cmd, struct kvs_buf *out) {
         // SET / DEL / MOD: kvs_aof_append writes only in aof mode (in snapshot and none mode the
         // AOF is never opened, and appending to an unopened AOF does nothing)
         case KVS_OP_SET:
-            ret = kvs_engine_set(eng, key, klen, value, vlen);
+            ret = kvs_command_exec_write(c, key, klen, value, vlen);
 
             // the engine changed: replicas must change too, even if the AOF write below fails
             if (ret == 0) {
@@ -160,7 +94,7 @@ int kvs_filter_protocol(const struct resp_cmd *cmd, struct kvs_buf *out) {
             }
 
             // save aof file
-            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_SET, key, klen, value, vlen) < 0) {
+            if (ret == 0 && kvs_aof_append(c->name, key, klen, value, vlen) < 0) {
                 ret = -1;
             }
 
@@ -171,25 +105,25 @@ int kvs_filter_protocol(const struct resp_cmd *cmd, struct kvs_buf *out) {
             return result == NULL ? resp_add_nil(out) : resp_add_bulk(out, result, rlen);
         }
         case KVS_OP_DEL:
-            ret = kvs_engine_del(eng, key, klen);
+            ret = kvs_command_exec_write(c, key, klen, NULL, 0);
 
             if (ret == 0) {
                 kvs_repl_propagate(c->name, key, klen, NULL, 0);
             }
 
-            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_DEL, key, klen, NULL, 0) < 0) {
+            if (ret == 0 && kvs_aof_append(c->name, key, klen, NULL, 0) < 0) {
                 ret = -1;
             }
 
             return kvs_reply_write(out, ret, "ERR no such key");
         case KVS_OP_MOD:
-            ret = kvs_engine_mod(eng, key, klen, value, vlen);
+            ret = kvs_command_exec_write(c, key, klen, value, vlen);
 
             if (ret == 0) {
                 kvs_repl_propagate(c->name, key, klen, value, vlen);
             }
 
-            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_MOD, key, klen, value, vlen) < 0) {
+            if (ret == 0 && kvs_aof_append(c->name, key, klen, value, vlen) < 0) {
                 ret = -1;
             }
 
@@ -226,17 +160,14 @@ int kvs_protocol(const char *msg, size_t length, struct kvs_buf *out, size_t *co
         return -1;
     }
 
-    // a bulk string may be as long as the biggest key or value. A master's stream is taken as
-    // it is (its writes passed the limits on the master), so a replica does not refuse it.
-    struct resp_limits lim;
-    if (g_cur_from_master) {
-        lim.max_bulk    = SIZE_MAX / 4;
-        lim.max_request = SIZE_MAX / 2;
-    } else {
+    struct resp_limits        lim;
+    const struct resp_limits *limp = NULL;
+    if (!g_cur_from_master) {
         size_t biggest  = g_cfg.limit.max_key_size > g_cfg.limit.max_value_size ? g_cfg.limit.max_key_size
                                                                                  : g_cfg.limit.max_value_size;
         lim.max_bulk    = biggest;
         lim.max_request = g_cfg.limit.max_key_size + g_cfg.limit.max_value_size + KVS_REQUEST_OVERHEAD;
+        limp            = &lim;
     }
 
     size_t pos = 0; // bytes of msg consumed
@@ -250,7 +181,7 @@ int kvs_protocol(const char *msg, size_t length, struct kvs_buf *out, size_t *co
 
         struct resp_cmd cmd;
         const char     *err = NULL;
-        ssize_t         n   = resp_parse(msg + pos, length - pos, &lim, &cmd, &err);
+        ssize_t         n   = resp_parse(msg + pos, length - pos, limp, &cmd, &err);
         if (n == 0) {
             break; // incomplete: wait for more data
         }
@@ -319,7 +250,7 @@ static int load_local_data(void) {
         case KVS_PERSIST_AOF:
             // replay must happen before kvs_aof_open, and goes straight to the engine,
             // so replayed operations are not appended to the log again
-            if (kvs_aof_load(g_cfg.persist.appendfilename) < 0) {
+            if (kvs_aof_load(g_cfg.persist.appendfilename, g_cfg.persist.aof_load_truncated) < 0) {
                 printf("refuse to start: %s is corrupt or unreadable\n", g_cfg.persist.appendfilename);
                 return -1;
             }
@@ -363,6 +294,8 @@ int main(int argc, char *argv[]) {
         snprintf(cwd, sizeof(cwd), "%s", g_cfg.persist.dir);
     }
 
+    kvs_snapshot_set_checksum(g_cfg.persist.snapshot_checksum);
+
     const char    *host_ip     = g_cfg.server.host_ip;
     unsigned short port        = g_cfg.server.port;
     int            is_replica  = g_cfg.repl.role == KVS_ROLE_REPLICA;
@@ -380,6 +313,10 @@ int main(int argc, char *argv[]) {
     } else {
         printf("config: persistence %s, dir %s, dbfilename %s, appendfilename %s\n",
                kvs_persist_name(g_cfg.persist.mode), cwd, g_cfg.persist.dbfilename, g_cfg.persist.appendfilename);
+    }
+    printf("config: snapshot-checksum %s\n", g_cfg.persist.snapshot_checksum ? "yes" : "no");
+    if (g_cfg.persist.mode == KVS_PERSIST_AOF) {
+        printf("config: aof-load-truncated %s\n", g_cfg.persist.aof_load_truncated ? "yes" : "no");
     }
     printf("config: mempool-size %zu, mempool-block-size %zu (each engine)\n", g_cfg.pool.mempool_size,
            g_cfg.pool.mempool_block_size);

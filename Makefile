@@ -4,7 +4,7 @@ CFLAGS = -Wall -Wextra -g -Isrc
 # network layer: src/net/ntyco.c (NtyCo coroutines, default), src/net/reactor.c (epoll) or
 # src/net/proactor.c (io_uring). Run make clean before switching:
 #   make clean && make all NET_SRC=src/net/reactor.c
-NET_SRC ?= src/net/ntyco.c
+NET_SRC ?= src/net/reactor.c
 
 # liburing: persistence/uring_file.c writes files with it, and proactor.c uses it for sockets
 LIBS = -luring
@@ -18,9 +18,9 @@ LIBS     += -lpthread -ldl
 endif
 
 SERVER_SRC = src/kvstore.c src/mem_pool/mem_pool.c $(NET_SRC) src/persistence/snapshot.c src/persistence/aof.c src/persistence/persist_util.c src/persistence/uring_file.c src/replication/replication.c src/config/config.c \
-             src/protocol/resp.c src/common/kvs_buf.c
+             src/protocol/resp.c src/common/kvs_buf.c src/command/command.c
 SERVER_HDR = src/net/net.h src/mem_pool/mem_pool.h src/persistence/persist.h src/persistence/uring_file.h src/replication/repl.h src/config/config.h \
-             src/protocol/resp.h src/common/kvs_buf.h
+             src/protocol/resp.h src/common/kvs_buf.h src/command/command.h
 
 # all four engines in one server; the command prefix picks one (A / H / RB / S)
 ENGINE_SRC = src/kv_engine/engine.c src/kv_engine/kvs_array.c src/kv_engine/kvs_hash.c \
@@ -87,7 +87,7 @@ out/test_array: tests/test_array.c src/kv_engine/kvs_array.c src/kv_engine/kvs_a
 	@mkdir -p out
 	$(CC) $(CFLAGS) -fsanitize=address $(filter %.c,$^) -o $@
 
-out/test_persist: tests/test_persist.c src/persistence/snapshot.c src/persistence/aof.c $(ENGINE_SRC) \
+out/test_persist: tests/test_persist.c src/persistence/snapshot.c src/persistence/aof.c $(ENGINE_SRC) src/protocol/resp.c src/common/kvs_buf.c src/command/command.c \
                   $(ENGINE_HDR) src/config/config.h src/persistence/persist.h src/mem_pool/mem_pool.h src/mem_pool/mem_pool.c src/persistence/persist_util.c src/persistence/uring_file.c src/persistence/uring_file.h
 	@mkdir -p out
 	$(CC) $(CFLAGS) -fsanitize=address $(filter %.c,$^) -o $@ -luring

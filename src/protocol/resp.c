@@ -92,7 +92,7 @@ static ssize_t parse_multibulk(const char *buf, size_t len, const struct resp_li
         if (r <= 0) {
             return r;
         }
-        if (blen < 0 || (unsigned long long)blen > lim->max_bulk) {
+        if (blen < 0 || (lim != NULL && (unsigned long long)blen > lim->max_bulk)) {
             *err = "Protocol error: invalid bulk length";
             return -1;
         }
@@ -167,7 +167,7 @@ ssize_t resp_parse(const char *buf, size_t len, const struct resp_limits *lim, s
     ssize_t n = buf[0] == '*' ? parse_multibulk(buf, len, lim, cmd, err) : parse_inline(buf, len, cmd, err);
 
     // still incomplete with more bytes than any allowed command: it would only keep growing
-    if (n == 0 && len > lim->max_request) {
+    if (n == 0 && lim != NULL && len > lim->max_request) {
         *err = "Protocol error: request too large";
         return -1;
     }

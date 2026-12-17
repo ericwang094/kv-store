@@ -12,19 +12,23 @@
 #include "persistence/uring_file.h"
 #include "kv_engine/engine.h"
 
-#define KVS_SNAPSHOT_COUNT_OFFSET 5 // magic(4) + version(1)
 #define KVS_SNAPSHOT_BUF_SIZE (64 * 1024)
 
 // Small pieces are collected here and written together. It is the only memory a save needs,
 // however much data there is. Only one save runs at a time, so one buffer is enough
 static char g_save_buf[KVS_SNAPSHOT_BUF_SIZE];
 
+// config "snapshot-checksum": 1 = write the crc and check it on load; 0 = write 0, check nothing
+static int g_checksum = 1;
+
+void kvs_snapshot_set_checksum(int on) {
+    g_checksum = on;
+}
+
 typedef struct snapshot_ctx_s {
     int fd;
     size_t used;      // bytes waiting in g_save_buf
     uint32_t crc;
-    uint32_t count;   // records written so far, all engines
-    uint8_t engine;   // engine being traversed: written in front of each record
 } snapshot_ctx_t;
 
 // write what is waiting in g_save_buf to the file
@@ -36,7 +40,12 @@ static int flush_buf(snapshot_ctx_t *ctx) {
     return 0;
 }
 
-static int put_bytes(snapshot_ctx_t *ctx, const void *data, size_t len) {
+// write len bytes to the file (through g_save_buf) and add them to the crc (only if it is written)
+static int write_bytes(snapshot_ctx_t *ctx, const void *data, size_t len) {
+    if (g_checksum) {
+        ctx->crc = crc32_update(ctx->crc, data, len);
+    }
+
     if (len > sizeof(g_save_buf) - ctx->used && flush_buf(ctx) != 0) {
         return -1;
     }
@@ -48,33 +57,26 @@ static int put_bytes(snapshot_ctx_t *ctx, const void *data, size_t len) {
     return 0;
 }
 
-// put_bytes for the records, which the crc covers
-static int write_bytes(snapshot_ctx_t *ctx, const void *data, size_t len) {
-    if (put_bytes(ctx, data, len) != 0) {
-        return -1;
-    }
-
-    ctx->crc = crc32_update(ctx->crc, data, len);
-    return 0;
-}
-
+// one record of the engine section being written: [klen u32][key][vlen u32][value].
 // key / value are binary safe: their lengths come from the engine, never from strlen
 static int snapshot_write_cb(const char *key, size_t klen, const char *value, size_t vlen, void *ctx) {
     snapshot_ctx_t *ss_ctx = ctx;
+
+    // a length must fit in u32, and klen must not look like the section end marker
+    if (klen >= KVS_SNAPSHOT_SECTION_END || vlen > UINT32_MAX) {
+        fprintf(stderr, "snapshot save: key or value too long for the file format\n");
+        return -1;
+    }
     uint32_t k_len = (uint32_t)klen;
     uint32_t v_len = (uint32_t)vlen;
 
-    if (write_bytes(ss_ctx, &ss_ctx->engine, sizeof(ss_ctx->engine)) < 0 ||
-        write_bytes(ss_ctx, &k_len, sizeof(k_len)) < 0 ||
+    if (write_bytes(ss_ctx, &k_len, sizeof(k_len)) < 0 ||
         write_bytes(ss_ctx, key, k_len) < 0 ||
         write_bytes(ss_ctx, &v_len, sizeof(v_len)) < 0 ||
         write_bytes(ss_ctx, value, v_len) < 0) {
 
         return -1;
     }
-
-    ss_ctx->count++;
-
     return 0;
 }
 
@@ -92,20 +94,15 @@ static int take_u32(struct kvs_map *m, uint32_t *out) {
 
 // take one [len u32][bytes] field; its length goes to *len_out. Returns the bytes inside the mapped
 // file (no '\0' after them, nothing to free), NULL if the file ends before the field does
-static const char *take_string(struct kvs_map *m, uint32_t *len_out, uint32_t *crc) {
+static const char *take_string(struct kvs_map *m, uint32_t *len_out) {
     uint32_t len;
     if (take_u32(m, &len) < 0) {
         return NULL;
     }
-
     const char *s = kvs_map_take(m, len);
-    if (s == NULL) {
-        return NULL;
+    if (s != NULL) {
+        *len_out = len;
     }
-
-    *crc = crc32_update(*crc, &len, sizeof(len));
-    *crc = crc32_update(*crc, s, len);
-    *len_out = len;
     return s;
 }
 
@@ -153,33 +150,35 @@ int kvs_snapshot_save(const char *path) {
         .fd = fd,
         .used = 0,
         .crc = 0,
-        .count = 0,
-        .engine = 0,
     };
 
-    // magic + version + count placeholder
+    // header: magic + version
     uint8_t version = KVS_SNAPSHOT_VERSION;
-    if (put_bytes(&ctx, KVS_SNAPSHOT_MAGIC, 4) != 0 ||
-        put_bytes(&ctx, &version, sizeof(version)) != 0 ||
-        put_bytes(&ctx, &ctx.count, sizeof(ctx.count)) != 0) {
+    if (write_bytes(&ctx, KVS_SNAPSHOT_MAGIC, 4) != 0 || write_bytes(&ctx, &version, sizeof(version)) != 0) {
         return snapshot_save_fail(fd, tmp);
     }
 
-    // every engine goes into the same file, so one rename makes all of them visible at once
+    // one section per engine: [engine u8], its records, [section end u32]. Every engine goes
+    // into the same file, so one rename makes all of them visible at once
+    uint32_t section_end = KVS_SNAPSHOT_SECTION_END;
     for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
-        ctx.engine = (uint8_t)eng;
-        if (kvs_engine_traversal(eng, snapshot_write_cb, &ctx) != 0) {
+        uint8_t engine = (uint8_t)eng;
+        if (write_bytes(&ctx, &engine, sizeof(engine)) != 0 ||
+            kvs_engine_traversal(eng, snapshot_write_cb, &ctx) != 0 ||
+            write_bytes(&ctx, &section_end, sizeof(section_end)) != 0) {
             return snapshot_save_fail(fd, tmp);
         }
     }
 
-    if (put_bytes(&ctx, &ctx.crc, sizeof(ctx.crc)) != 0 || flush_buf(&ctx) != 0) {
+    // EOF
+    uint8_t eof = KVS_SNAPSHOT_EOF;
+    if (write_bytes(&ctx, &eof, sizeof(eof)) != 0) {
         return snapshot_save_fail(fd, tmp);
     }
 
-    // go back to position 5 to fill in the real count, then flush everything to the disk
-    if (kvs_uring_write(fd, &ctx.count, sizeof(ctx.count), KVS_SNAPSHOT_COUNT_OFFSET) != 0 ||
-        kvs_uring_fsync(fd) != 0) {
+    // checksum
+    uint32_t crc = ctx.crc;
+    if (write_bytes(&ctx, &crc, sizeof(crc)) != 0 || flush_buf(&ctx) != 0 || kvs_uring_fsync(fd) != 0) {
         return snapshot_save_fail(fd, tmp);
     }
 
@@ -214,61 +213,75 @@ int kvs_snapshot_load(const char *path) {
         return -1;
     }
 
-    // read header
+    // header: magic + version
     const char *magic = kvs_map_take(&m, 4);
     const uint8_t *version = kvs_map_take(&m, 1);
-    uint32_t count;
-    if (magic == NULL || version == NULL || take_u32(&m, &count) < 0) {
+    if (magic == NULL || version == NULL) {
         return snapshot_load_fail(&m, "truncated header");
     }
-
     if (memcmp(magic, KVS_SNAPSHOT_MAGIC, 4) != 0) {
         return snapshot_load_fail(&m, "bad magic, not a snapshot file");
     }
-
     if (*version != KVS_SNAPSHOT_VERSION) {
-        return snapshot_load_fail(&m, "Unsupported version");
+        return snapshot_load_fail(&m, "Version number incorrect.");
     }
 
-    // read data entry by entry and put it into kvs engine
-    uint32_t crc = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        const uint8_t *engine = kvs_map_take(&m, 1);
-        if (engine == NULL) {
-            return snapshot_load_fail(&m, "truncated record");
+    // sections until EOF: [engine u8] then records until the section end marker
+    uint32_t count = 0;
+    for (;;) {
+        const uint8_t *op = kvs_map_take(&m, 1);
+        if (op == NULL) {
+            return snapshot_load_fail(&m, "truncated, no EOF");
         }
-        if (*engine >= KVS_ENGINE_END) {
+        if (*op == KVS_SNAPSHOT_EOF) {
+            break;
+        }
+        if (*op >= KVS_ENGINE_END) {
             return snapshot_load_fail(&m, "bad engine");
         }
-        crc = crc32_update(crc, engine, 1);
+        int engine = *op;
 
-        uint32_t klen, vlen;
-        const char *key = take_string(&m, &klen, &crc);
-        if (key == NULL) {
-            return snapshot_load_fail(&m, "bad key");
-        }
+        for (;;) {
+            // the next u32 is the section end marker or the klen of a record
+            uint32_t klen;
+            if (take_u32(&m, &klen) < 0) {
+                return snapshot_load_fail(&m, "truncated section");
+            }
+            if (klen == KVS_SNAPSHOT_SECTION_END) {
+                break;
+            }
+            const char *key = kvs_map_take(&m, klen);
+            if (key == NULL) {
+                return snapshot_load_fail(&m, "bad key");
+            }
+            uint32_t vlen;
+            const char *value = take_string(&m, &vlen);
+            if (value == NULL) {
+                return snapshot_load_fail(&m, "bad value");
+            }
 
-        const char *value = take_string(&m, &vlen, &crc);
-        if (value == NULL) {
-            return snapshot_load_fail(&m, "bad value");
-        }
-
-        // the engine copies key and value, so they do not depend on the mapping
-        if (kvs_engine_set(*engine, key, klen, value, vlen) != 0) {
-            return snapshot_load_fail(&m, "kvs engine set failed");
+            // the engine copies key and value, so they do not depend on the mapping
+            if (kvs_engine_set(engine, key, klen, value, vlen) != 0) {
+                return snapshot_load_fail(&m, "kvs engine set failed");
+            }
+            count++;
         }
     }
 
-    // read checksum and validation
+    // crc of every byte from the magic to the EOF byte. Like Redis: not checked with
+    // snapshot-checksum no, nor when the file holds 0 (it was saved with snapshot-checksum no)
+    size_t crc_offset = m.pos;
     uint32_t crc_in_file;
     if (take_u32(&m, &crc_in_file) < 0) {
         return snapshot_load_fail(&m, "missing crc");
     }
-
-    if (crc != crc_in_file) {
-        return snapshot_load_fail(&m, "crc mismatch, file is corrupt");
+    if (g_checksum) {
+        if (crc_in_file == 0) {
+            fprintf(stderr, "snapshot: %s was saved with snapshot-checksum no, crc not checked\n", path);
+        } else if (crc32_update(0, m.data, crc_offset) != crc_in_file) {
+            return snapshot_load_fail(&m, "crc mismatch, file is corrupt");
+        }
     }
-
     if (m.pos != m.len) {
         return snapshot_load_fail(&m, "trailing bytes after crc");
     }
