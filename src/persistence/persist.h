@@ -63,40 +63,28 @@ void kvs_snapshot_set_checksum(int on);
 
 // ------ AOF ------
 /**
- * [magic "KAOF" 4B][version u8]
- *   [op u8][engine u8][klen u32][key][vlen u32][value][crc u32]
- * crc covers op .. value of that one record. DEL has vlen = 0.
- * engine is KVS_ENGINE_xxx (kv_engine/engine.h). Version 1 files (no engine byte) are refused.
+ * The AOF is plain RESP, like Redis: every write command, one after another, as the same
+ * RESP array a replica gets for it. No header, no checksum; `cat` shows it:
+ *   *3\r\n$4\r\nHSET\r\n$4\r\nname\r\n$4\r\neric\r\n      HSET name eric
+ *   *2\r\n$5\r\nRBDEL\r\n$1\r\nk\r\n                      RBDEL k
+ * The command name says the engine and the operation (command/command.h). Files in the old
+ * binary format (starting with "KAOF") are refused.
  */
 
-#define KVS_AOF_MAGIC "KAOF"
-#define KVS_AOF_VERSION 2
-#define KVS_AOF_HEADER_SIZE 5  // magic(4) + version(1)
-
-// the op byte of an AOF record: these values are stored on disk
-enum {
-    KVS_AOF_OP_START = 0,
-
-    KVS_AOF_OP_SET = KVS_AOF_OP_START,
-    KVS_AOF_OP_MOD,
-    KVS_AOF_OP_DEL,
-
-    KVS_AOF_OP_END,
-};
-
-// open for appending, create with a header if is missing. 0 ok, < 0 error
+// open for appending, create it if it is missing. 0 ok, < 0 error
 int kvs_aof_open(const char *path);
 
-// append one record (op on engine) and fsync. value is NULL (and value_len 0) for DEL.
-// key / value are binary safe: key_len / value_len bytes, '\0' included.
-// 0 ok, < 0 write fail
-int kvs_aof_append(uint8_t engine, uint8_t op, const char *key, size_t key_len, const char *value,
-                   size_t value_len);
+// append one write command (cmd is its name, e.g. "HSET") and fsync.
+// no AOF is open. 0 ok, < 0 write fail
+int kvs_aof_append(const char *cmd, const char *key, size_t klen, const char *value, size_t vlen);
+
 void kvs_aof_close(void);
 
-// drop all records, keep the header. 0 ok, < 0 error.
+// drop every command. 0 ok, < 0 error.
 // The server no longer calls it (snapshot and aof are separate modes); kept for tests.
 int kvs_aof_reset(void);
+
+// replay the AOF into the engines
 int kvs_aof_load(const char *path);
 
 #endif

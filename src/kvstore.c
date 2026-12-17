@@ -94,7 +94,7 @@ int kvs_filter_protocol(const struct resp_cmd *cmd, struct kvs_buf *out) {
             }
 
             // save aof file
-            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_SET, key, klen, value, vlen) < 0) {
+            if (ret == 0 && kvs_aof_append(c->name, key, klen, value, vlen) < 0) {
                 ret = -1;
             }
 
@@ -111,7 +111,7 @@ int kvs_filter_protocol(const struct resp_cmd *cmd, struct kvs_buf *out) {
                 kvs_repl_propagate(c->name, key, klen, NULL, 0);
             }
 
-            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_DEL, key, klen, NULL, 0) < 0) {
+            if (ret == 0 && kvs_aof_append(c->name, key, klen, NULL, 0) < 0) {
                 ret = -1;
             }
 
@@ -123,7 +123,7 @@ int kvs_filter_protocol(const struct resp_cmd *cmd, struct kvs_buf *out) {
                 kvs_repl_propagate(c->name, key, klen, value, vlen);
             }
 
-            if (ret == 0 && kvs_aof_append(eng, KVS_AOF_OP_MOD, key, klen, value, vlen) < 0) {
+            if (ret == 0 && kvs_aof_append(c->name, key, klen, value, vlen) < 0) {
                 ret = -1;
             }
 

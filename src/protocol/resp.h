@@ -41,7 +41,7 @@ struct resp_limits {
 };
 
 /**
- * Parse the command at the start of buf[0..len).
+ * Parse the command
  * Returns > 0: a complete command, that many bytes long, is in *cmd
  *           0: incomplete, wait for more bytes (nothing in *cmd)
  *          -1: protocol error, *err says why. The stream cannot be trusted any more: reply

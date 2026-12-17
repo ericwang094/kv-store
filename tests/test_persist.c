@@ -575,6 +575,11 @@ static void test_binary_all_engines(void) {
     teardown();
 }
 
+// the SET command of each engine (command/command.c)
+static const char *set_cmd[KVS_ENGINE_END] = {
+    [KVS_ENGINE_ARRAY] = "ASET", [KVS_ENGINE_HASH] = "HSET", [KVS_ENGINE_RBTREE] = "RBSET", [KVS_ENGINE_SKIPLIST] = "SSET",
+};
+
 static void test_aof_binary(void) {
     clean_files();
     setup();
@@ -583,13 +588,13 @@ static void test_aof_binary(void) {
     for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
         for (int i = 0; i < BIN_KEYS; i++) {
             size_t vlen = bin_value(i, value);
-            assert(kvs_aof_append(eng, KVS_AOF_OP_SET, bin_keys[i].data, bin_keys[i].len, value, vlen) == 0);
+            assert(kvs_aof_append(set_cmd[eng], bin_keys[i].data, bin_keys[i].len, value, vlen) == 0);
         }
     }
     char *big = make_big(BIG_LEN);
-    assert(kvs_aof_append(H, KVS_AOF_OP_SET, "big\0", 4, big, BIG_LEN) == 0);
-    assert(kvs_aof_append(H, KVS_AOF_OP_MOD, "a\0b", 3, "a\0b\0=\r\n2", 8) == 0);
-    assert(kvs_aof_append(H, KVS_AOF_OP_DEL, "", 0, NULL, 0) == 0); // the empty key
+    assert(kvs_aof_append("HSET", "big\0", 4, big, BIG_LEN) == 0);
+    assert(kvs_aof_append("HMOD", "a\0b", 3, "a\0b\0=\r\n2", 8) == 0);
+    assert(kvs_aof_append("HDEL", "", 0, NULL, 0) == 0); // the empty key
     kvs_aof_close();
 
     restart();
@@ -615,12 +620,12 @@ static void test_aof_replay_all_engines(void) {
     clean_files();
     setup();
     assert(kvs_aof_open(AOF_PATH) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_ARRAY, KVS_AOF_OP_SET, S("k"), S("a")) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_HASH, KVS_AOF_OP_SET, S("k"), S("h")) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_RBTREE, KVS_AOF_OP_SET, S("k"), S("r")) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_SKIPLIST, KVS_AOF_OP_SET, S("k"), S("s")) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_RBTREE, KVS_AOF_OP_MOD, S("k"), S("r2")) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_SKIPLIST, KVS_AOF_OP_DEL, S("k"), NULL, 0) == 0);
+    assert(kvs_aof_append("ASET", S("k"), S("a")) == 0);
+    assert(kvs_aof_append("HSET", S("k"), S("h")) == 0);
+    assert(kvs_aof_append("RBSET", S("k"), S("r")) == 0);
+    assert(kvs_aof_append("SSET", S("k"), S("s")) == 0);
+    assert(kvs_aof_append("RBMOD", S("k"), S("r2")) == 0);
+    assert(kvs_aof_append("SDEL", S("k"), NULL, 0) == 0);
     kvs_aof_close();
 
     restart();
@@ -633,42 +638,74 @@ static void test_aof_replay_all_engines(void) {
     teardown();
 }
 
+// the file is plain RESP: exactly the bytes a replica gets for each write
+static void test_aof_file_is_resp(void) {
+    clean_files();
+    setup();
+    assert(kvs_aof_open(AOF_PATH) == 0);
+    assert(kvs_aof_append("HSET", S("name"), S("eric")) == 0);
+    assert(kvs_aof_append("RBDEL", S("k"), NULL, 0) == 0);
+    kvs_aof_close();
+
+    const char expected[] = "*3\r\n$4\r\nHSET\r\n$4\r\nname\r\n$4\r\neric\r\n"
+                            "*2\r\n$5\r\nRBDEL\r\n$1\r\nk\r\n";
+    unsigned char got[128];
+    assert(read_file(AOF_PATH, got, sizeof(got)) == (long)sizeof(expected) - 1);
+    assert(memcmp(got, expected, sizeof(expected) - 1) == 0);
+    teardown();
+}
+
+// a crash while appending leaves the last command cut short: it is dropped, the rest replayed
+static void test_aof_truncated_tail(void) {
+    clean_files();
+    setup();
+    assert(kvs_aof_open(AOF_PATH) == 0);
+    assert(kvs_aof_append("HSET", S("a"), S("1")) == 0);
+    long first_end = file_size(AOF_PATH);
+    assert(kvs_aof_append("HSET", S("b"), S("2")) == 0);
+    kvs_aof_close();
+    assert(truncate(AOF_PATH, file_size(AOF_PATH) - 3) == 0); // inside the second command
+
+    restart();
+    printf("aof truncated tail (the \"dropping\" line is expected):\n  ");
+    fflush(stdout);
+    assert(kvs_aof_load(AOF_PATH) == 0);
+    expect("a", "1");
+    assert(kvs_engine_get(H, S("b"), NULL) == NULL);
+    assert(file_size(AOF_PATH) == first_end); // new appends start after the last whole command
+    teardown();
+}
+
 // write raw bytes as the whole aof file
-static void write_aof(const unsigned char *data, size_t len) {
+static void write_aof(const char *data, size_t len) {
     FILE *fp = fopen(AOF_PATH, "wb");
     assert(fp != NULL);
     assert(fwrite(data, 1, len, fp) == len);
     fclose(fp);
 }
 
+static void expect_aof_fails(const char *what, const char *data, size_t len) {
+    clean_files();
+    setup();
+    write_aof(data, len);
+    printf("  aof: %-31s ", what);
+    fflush(stdout);
+    assert(kvs_aof_load(AOF_PATH) < 0);
+    teardown();
+}
+
+#define BAD(what, lit) expect_aof_fails(what, lit, sizeof(lit) - 1)
+
 static void test_aof_load_refuses_bad_files(void) {
     printf("bad aof cases (the \"aof load failed\" lines are expected):\n");
-
-    // version 1: the old format, without an engine byte
-    clean_files();
-    setup();
-    const unsigned char v1[] = {'K', 'A', 'O', 'F', 0x01};
-    write_aof(v1, sizeof(v1));
-    printf("  aof: %-31s ", "version 1");
-    fflush(stdout);
-    assert(kvs_aof_load(AOF_PATH) < 0);
-    teardown();
-
-    // a record naming an engine that does not exist
-    clean_files();
-    setup();
-    assert(kvs_aof_open(AOF_PATH) == 0);
-    assert(kvs_aof_append(KVS_ENGINE_HASH, KVS_AOF_OP_SET, S("k"), S("v")) == 0);
-    kvs_aof_close();
-    FILE *fp = fopen(AOF_PATH, "r+b");
-    assert(fp != NULL);
-    assert(fseek(fp, KVS_AOF_HEADER_SIZE + 1, SEEK_SET) == 0); // engine byte, after op
-    assert(fputc(0x09, fp) == 0x09);
-    fclose(fp);
-    printf("  aof: %-31s ", "bad engine byte");
-    fflush(stdout);
-    assert(kvs_aof_load(AOF_PATH) < 0);
-    teardown();
+    BAD("old binary format (KAOF)", "KAOF\x02");
+    BAD("inline command", "HSET k v\r\n");
+    BAD("bad bulk length", "*3\r\n$4\r\nHSET\r\n$x\r\nk\r\n$1\r\nv\r\n");
+    BAD("bulk not ended by CRLF", "*3\r\n$4\r\nHSET\r\n$1\r\nkX\r\n$1\r\nv\r\n");
+    BAD("unknown command", "*3\r\n$4\r\nNOPE\r\n$1\r\nk\r\n$1\r\nv\r\n");
+    BAD("not a write (HGET)", "*2\r\n$4\r\nHGET\r\n$1\r\nk\r\n");
+    BAD("wrong argument count", "*2\r\n$4\r\nHSET\r\n$1\r\nk\r\n");
+    BAD("damage after a good command", "*3\r\n$4\r\nHSET\r\n$1\r\nk\r\n$1\r\nv\r\n#junk\r\n");
 }
 
 int main(void) {
@@ -688,6 +725,8 @@ int main(void) {
     test_roundtrip_all_engines();
     test_aof_replay_all_engines();
     test_aof_load_refuses_bad_files();
+    test_aof_file_is_resp();
+    test_aof_truncated_tail();
     test_binary_all_engines();
     test_aof_binary();
     clean_files();

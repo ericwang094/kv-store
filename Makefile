@@ -87,7 +87,7 @@ out/test_array: tests/test_array.c src/kv_engine/kvs_array.c src/kv_engine/kvs_a
 	@mkdir -p out
 	$(CC) $(CFLAGS) -fsanitize=address $(filter %.c,$^) -o $@
 
-out/test_persist: tests/test_persist.c src/persistence/snapshot.c src/persistence/aof.c $(ENGINE_SRC) \
+out/test_persist: tests/test_persist.c src/persistence/snapshot.c src/persistence/aof.c $(ENGINE_SRC) src/protocol/resp.c src/common/kvs_buf.c src/command/command.c \
                   $(ENGINE_HDR) src/config/config.h src/persistence/persist.h src/mem_pool/mem_pool.h src/mem_pool/mem_pool.c src/persistence/persist_util.c src/persistence/uring_file.c src/persistence/uring_file.h
 	@mkdir -p out
 	$(CC) $(CFLAGS) -fsanitize=address $(filter %.c,$^) -o $@ -luring
