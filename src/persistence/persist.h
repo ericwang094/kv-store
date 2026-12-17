@@ -84,7 +84,12 @@ void kvs_aof_close(void);
 // The server no longer calls it (snapshot and aof are separate modes); kept for tests.
 int kvs_aof_reset(void);
 
-// replay the AOF into the engines
-int kvs_aof_load(const char *path);
+// replay the AOF into the engines. load_truncated is config "aof-load-truncated" (as in Redis),
+// for a file whose last command is incomplete (a crash while appending it):
+//   1: drop that command (truncate the file after the last complete one) and load the rest
+//   0: refuse to load, the file is left as it is
+// Any other damage is refused either way.
+// 0 loaded, 1 file does not exist (fresh start), < 0 corrupt / io err
+int kvs_aof_load(const char *path, int load_truncated);
 
 #endif

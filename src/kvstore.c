@@ -250,7 +250,7 @@ static int load_local_data(void) {
         case KVS_PERSIST_AOF:
             // replay must happen before kvs_aof_open, and goes straight to the engine,
             // so replayed operations are not appended to the log again
-            if (kvs_aof_load(g_cfg.persist.appendfilename) < 0) {
+            if (kvs_aof_load(g_cfg.persist.appendfilename, g_cfg.persist.aof_load_truncated) < 0) {
                 printf("refuse to start: %s is corrupt or unreadable\n", g_cfg.persist.appendfilename);
                 return -1;
             }
@@ -315,6 +315,9 @@ int main(int argc, char *argv[]) {
                kvs_persist_name(g_cfg.persist.mode), cwd, g_cfg.persist.dbfilename, g_cfg.persist.appendfilename);
     }
     printf("config: snapshot-checksum %s\n", g_cfg.persist.snapshot_checksum ? "yes" : "no");
+    if (g_cfg.persist.mode == KVS_PERSIST_AOF) {
+        printf("config: aof-load-truncated %s\n", g_cfg.persist.aof_load_truncated ? "yes" : "no");
+    }
     printf("config: mempool-size %zu, mempool-block-size %zu (each engine)\n", g_cfg.pool.mempool_size,
            g_cfg.pool.mempool_block_size);
     printf("config: max-key-size %zu, max-value-size %zu\n", g_cfg.limit.max_key_size,

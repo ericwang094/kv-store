@@ -598,7 +598,7 @@ static void test_aof_binary(void) {
     kvs_aof_close();
 
     restart();
-    assert(kvs_aof_load(AOF_PATH) == 0);
+    assert(kvs_aof_load(AOF_PATH, 1) == 0);
     for (int eng = KVS_ENGINE_START; eng < KVS_ENGINE_END; eng++) {
         if (eng != H) {
             expect_binary(eng);
@@ -629,7 +629,7 @@ static void test_aof_replay_all_engines(void) {
     kvs_aof_close();
 
     restart();
-    assert(kvs_aof_load(AOF_PATH) == 0);
+    assert(kvs_aof_load(AOF_PATH, 1) == 0);
     assert(store_count() == 3);
     expect_in(KVS_ENGINE_ARRAY, "k", "a");
     expect_in(KVS_ENGINE_HASH, "k", "h");
@@ -655,8 +655,9 @@ static void test_aof_file_is_resp(void) {
     teardown();
 }
 
-// a crash while appending leaves the last command cut short: it is dropped, the rest replayed
-static void test_aof_truncated_tail(void) {
+// a crash while appending leaves the last command cut short. Two commands, the second cut;
+// returns where the first one ends
+static long make_truncated_aof(void) {
     clean_files();
     setup();
     assert(kvs_aof_open(AOF_PATH) == 0);
@@ -665,14 +666,34 @@ static void test_aof_truncated_tail(void) {
     assert(kvs_aof_append("HSET", S("b"), S("2")) == 0);
     kvs_aof_close();
     assert(truncate(AOF_PATH, file_size(AOF_PATH) - 3) == 0); // inside the second command
-
     restart();
-    printf("aof truncated tail (the \"dropping\" line is expected):\n  ");
+    return first_end;
+}
+
+// aof-load-truncated yes: the cut command is dropped, the rest replayed
+static void test_aof_truncated_tail_yes(void) {
+    long first_end = make_truncated_aof();
+    printf("aof truncated tail, yes (the \"dropping\" line is expected):\n  ");
     fflush(stdout);
-    assert(kvs_aof_load(AOF_PATH) == 0);
+    assert(kvs_aof_load(AOF_PATH, 1) == 0);
     expect("a", "1");
     assert(kvs_engine_get(H, S("b"), NULL) == NULL);
     assert(file_size(AOF_PATH) == first_end); // new appends start after the last whole command
+    teardown();
+}
+
+// aof-load-truncated no: the load is refused and the file is not touched
+static void test_aof_truncated_tail_no(void) {
+    make_truncated_aof();
+    unsigned char before[128], after[128];
+    long          len = read_file(AOF_PATH, before, sizeof(before));
+    assert(len > 0);
+
+    printf("aof truncated tail, no (the \"incomplete command\" line is expected):\n  ");
+    fflush(stdout);
+    assert(kvs_aof_load(AOF_PATH, 0) < 0);
+    assert(read_file(AOF_PATH, after, sizeof(after)) == len);
+    assert(memcmp(before, after, (size_t)len) == 0);
     teardown();
 }
 
@@ -690,7 +711,7 @@ static void expect_aof_fails(const char *what, const char *data, size_t len) {
     write_aof(data, len);
     printf("  aof: %-31s ", what);
     fflush(stdout);
-    assert(kvs_aof_load(AOF_PATH) < 0);
+    assert(kvs_aof_load(AOF_PATH, 1) < 0);
     teardown();
 }
 
@@ -726,7 +747,8 @@ int main(void) {
     test_aof_replay_all_engines();
     test_aof_load_refuses_bad_files();
     test_aof_file_is_resp();
-    test_aof_truncated_tail();
+    test_aof_truncated_tail_yes();
+    test_aof_truncated_tail_no();
     test_binary_all_engines();
     test_aof_binary();
     clean_files();

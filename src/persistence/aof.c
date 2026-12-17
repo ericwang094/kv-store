@@ -119,7 +119,7 @@ static int aof_load_fail(struct kvs_map *m, const char *reason, size_t offset) {
     return -1;
 }
 
-int kvs_aof_load(const char *path) {
+int kvs_aof_load(const char *path, int load_truncated) {
     if (path == NULL) {
         return -1;
     }
@@ -185,9 +185,17 @@ int kvs_aof_load(const char *path) {
     size_t file_end = m.len;
     kvs_map_close(&m); // before truncating: a mapping must not reach past the end of its file
 
-    // the last command is incomplete (a crash while appending it): drop it, so new appends
-    // start right after the last complete command
+    // the last command is incomplete (a crash while appending it)
     if (pos < file_end) {
+        // no: refuse, the file stays as it is
+        if (!load_truncated) {
+            fprintf(stderr,
+                    "aof ends with an incomplete command at offset %zu (%zu bytes): fix the file, or set "
+                    "aof-load-truncated yes\n",
+                    pos, file_end - pos);
+            return -1;
+        }
+        // yes: drop it, so new appends start right after the last complete command
         fprintf(stderr, "aof: last command is incomplete, dropping %zu bytes at offset %zu\n",
                 file_end - pos, pos);
         if (aof_truncate(path, (off_t)pos) != 0) {
