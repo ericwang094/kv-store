@@ -160,17 +160,14 @@ int kvs_protocol(const char *msg, size_t length, struct kvs_buf *out, size_t *co
         return -1;
     }
 
-    // a bulk string may be as long as the biggest key or value. A master's stream is taken as
-    // it is (its writes passed the limits on the master), so a replica does not refuse it.
-    struct resp_limits lim;
-    if (g_cur_from_master) {
-        lim.max_bulk    = SIZE_MAX / 4;
-        lim.max_request = SIZE_MAX / 2;
-    } else {
+    struct resp_limits        lim;
+    const struct resp_limits *limp = NULL;
+    if (!g_cur_from_master) {
         size_t biggest  = g_cfg.limit.max_key_size > g_cfg.limit.max_value_size ? g_cfg.limit.max_key_size
                                                                                  : g_cfg.limit.max_value_size;
         lim.max_bulk    = biggest;
         lim.max_request = g_cfg.limit.max_key_size + g_cfg.limit.max_value_size + KVS_REQUEST_OVERHEAD;
+        limp            = &lim;
     }
 
     size_t pos = 0; // bytes of msg consumed
@@ -184,7 +181,7 @@ int kvs_protocol(const char *msg, size_t length, struct kvs_buf *out, size_t *co
 
         struct resp_cmd cmd;
         const char     *err = NULL;
-        ssize_t         n   = resp_parse(msg + pos, length - pos, &lim, &cmd, &err);
+        ssize_t         n   = resp_parse(msg + pos, length - pos, limp, &cmd, &err);
         if (n == 0) {
             break; // incomplete: wait for more data
         }
